@@ -1192,6 +1192,13 @@ export class PaletteStudio {
         this._oklch2dMaxC = null;
         this._oklchTarget = null;
         this._ringAngleState = null;
+        this._activePickerHex = null;
+        this._pickerDetachedFromAnchor = false;
+        this._svDragAngle = null;
+        this._oklchDragStart = null;
+        this._oklch1dDragStart = null;
+        this._wheelValDragStart = null;
+        this._geoDragStart = null;
         this._dockDragMode = null; // 'ring' | 'tri' | 'sq' | 'wheel'
         this._studioWheelDragIdx = -1;
         this._studioWheelDragStartL = null;
@@ -1215,7 +1222,8 @@ export class PaletteStudio {
         this._bindStudioUI();
         this.applyDockedPanelLayout();
         const base0 = this.app.palette.baseColors[this.app.palette.activeIndex] || this.app.palette.baseColors[0];
-        this.syncColorUI(base0, { displayHex: this.app.engine?.brush?.color || this.app.palette.getEffectiveHex(base0) });
+        const initPicker = this._activePickerHex || base0;
+        this.syncColorUI(initPicker, { displayHex: this.app.engine?.brush?.color || this.app.palette.getEffectiveHex(initPicker) });
     }
 
     _getDpr() {
@@ -1246,11 +1254,11 @@ export class PaletteStudio {
         this._liveDragRafId = requestAnimationFrame(() => {
             this._liveDragRafId = null;
             this.app._renderPalette();
-            const baseHex = this.getActiveBaseHex();
-            this._updateSliderContainerValues(document.getElementById('palette-live-sliders'), baseHex);
+            const pickerHex = this.getActivePickerHex();
+            this._updateSliderContainerValues(document.getElementById('palette-live-sliders'), pickerHex);
             if (this.isOpen()) {
-                this._updateSliderContainerValues(document.getElementById('studio-quick-sliders'), baseHex);
-                this._updateSliderContainerValues(document.getElementById('studio-live-sliders'), baseHex);
+                this._updateSliderContainerValues(document.getElementById('studio-quick-sliders'), pickerHex);
+                this._updateSliderContainerValues(document.getElementById('studio-live-sliders'), pickerHex);
                 if (this._studioWheelDragIdx < 0) {
                     this._drawStudioHarmonyWheel();
                 }
@@ -1262,7 +1270,7 @@ export class PaletteStudio {
     }
 
     _ensureOklchTarget(hex, { force = false } = {}) {
-        const clean = normalizeHex(hex, this.getActiveHex());
+        const clean = normalizeHex(hex, this.getActivePickerHex());
         if (!force && this._oklchTarget && this._oklchTarget.hex === clean) {
             return this._oklchTarget;
         }
@@ -1293,23 +1301,34 @@ export class PaletteStudio {
         });
     }
 
-    _getWheelAngle() {
+    _getWheelAngle(hexOverride = null) {
         const wheelSpace = this.app.palette.config.wheelSpace || 'ryb';
-        const clean = this.getActiveBaseHex();
+        const clean = hexOverride ? normalizeHex(hexOverride, this.getActivePickerHex()) : this.getActivePickerHex();
         if (this._ringAngleState && this._ringAngleState.hex === clean && this._ringAngleState.wheelSpace === wheelSpace) {
             return this._ringAngleState.angle;
         }
-        const rgbHue = this.app.hsv?.h ?? 0;
-        if (wheelSpace === 'ryb') return rgbHueToRybHue(rgbHue);
+        const rgb = hexToRgb(clean);
+        if (wheelSpace === 'cmyk') {
+            return rgbToWheelHsv(rgb.r, rgb.g, rgb.b, 'cmyk').h;
+        }
+        const hsv = (this.app.hsv && this._activePickerHex === clean)
+            ? this.app.hsv
+            : rgbToHsv(rgb.r, rgb.g, rgb.b);
+        if (wheelSpace === 'ryb') return rgbHueToRybHue(hsv.h);
         if (wheelSpace === 'oklch' || wheelSpace === 'oklab') {
             const target = this._ensureOklchTarget(clean);
-            return target.C > 0.004 ? target.H : hsvHueToOklchHue(rgbHue);
+            return target.C > 0.004 ? target.H : hsvHueToOklchHue(hsv.h);
         }
-        return rgbHue;
+        return hsv.h;
     }
 
     getActiveBaseHex() {
         return normalizeHex(this.app.palette.baseColors[this.app.palette.activeIndex], '#000000');
+    }
+
+    getActivePickerHex() {
+        if (this._activePickerHex) return this._activePickerHex;
+        return this.getActiveBaseHex();
     }
 
     getActiveHex() {
@@ -1317,7 +1336,7 @@ export class PaletteStudio {
     }
 
     // Apply picker value directly to active color + active main anchor
-    commitPickedHex(hex, { updateBase = true, deferSave = false, coordOverride = null, dragBaseline = null } = {}) {
+    commitPickedHex(hex, { updateBase = true, deferSave = false, coordOverride = null, dragBaseline = null, preserveHsv = false } = {}) {
         const clean = normalizeHex(hex, '#000000');
         const palette = this.app.palette;
         if (updateBase) {
@@ -1331,7 +1350,13 @@ export class PaletteStudio {
             this._pendingDeferredSave = true;
         }
         const effHex = palette.getEffectiveHex(clean);
-        this.app.setColor(effHex, { skipSave: deferSave, deferUi: deferSave, baseHex: clean });
+        this.app.setColor(effHex, {
+            skipSave: deferSave,
+            deferUi: deferSave,
+            preserveHsv,
+            baseHex: clean,
+            detachedFromAnchor: !updateBase
+        });
         if (updateBase) {
             if (deferSave) {
                 this._scheduleDragUISync();
@@ -1373,11 +1398,23 @@ export class PaletteStudio {
         const effHex = this.app.palette.getEffectiveHex(hex);
         if (deferSave) {
             this._pendingDeferredSave = true;
-            this.app.setColor(effHex, { skipSave: true, preserveHsv: true, deferUi: true, baseHex: hex });
+            this.app.setColor(effHex, {
+                skipSave: true,
+                preserveHsv: true,
+                deferUi: true,
+                baseHex: hex,
+                detachedFromAnchor: !updateBase
+            });
             if (updateBase) this._scheduleDragUISync();
             return;
         }
-        this.app.setColor(effHex, { skipSave: false, preserveHsv: true, deferUi: false, baseHex: hex });
+        this.app.setColor(effHex, {
+            skipSave: false,
+            preserveHsv: true,
+            deferUi: false,
+            baseHex: hex,
+            detachedFromAnchor: !updateBase
+        });
         if (updateBase) {
             this.app._renderPalette();
             this.app.palette.saveProjectPalette(this.app.currentProjectId);
@@ -1551,15 +1588,17 @@ export class PaletteStudio {
                 const y = clamp(e.clientY - rect.top, 0, rect.height || 1);
                 const s = (x / (rect.width || 1)) * 100;
                 const v = 100 - (y / (rect.height || 1)) * 100;
-                const wheelAngle = this._getWheelAngle();
+                const wheelAngle = this._svDragAngle !== null ? this._svDragAngle : this._getWheelAngle();
                 this.commitWheelHsv(wheelAngle, s, v, { deferSave, dragBaseline: this._dragGroupBaseline });
             };
             svPicker.onpointerdown = (e) => {
                 this._beginDragGroupBaseline();
+                this._svDragAngle = this._getWheelAngle();
                 try { svPicker.setPointerCapture(e.pointerId); } catch (_) {}
                 updateFromSV(e, true);
                 const onMove = (pe) => updateFromSV(pe, true);
                 const onUp = (pe) => {
+                    this._svDragAngle = null;
                     svPicker.removeEventListener('pointermove', onMove);
                     svPicker.removeEventListener('pointerup', onUp);
                     svPicker.removeEventListener('pointercancel', onUp);
@@ -1575,15 +1614,27 @@ export class PaletteStudio {
         }
 
         if (hueSlider) {
-            hueSlider.onpointerdown = () => this._beginDragGroupBaseline();
+            let hueDragSV = null;
+            const clearHueDrag = () => { hueDragSV = null; };
+            hueSlider.onpointerdown = () => {
+                this._beginDragGroupBaseline();
+                hueDragSV = { s: this.app.hsv?.s ?? 100, v: this.app.hsv?.v ?? 100 };
+                window.addEventListener('pointerup', clearHueDrag, { once: true });
+                window.addEventListener('pointercancel', clearHueDrag, { once: true });
+            };
             hueSlider.oninput = (e) => {
                 const angle = parseFloat(e.target.value) || 0;
-                this.commitWheelHsv(angle, this.app.hsv.s, this.app.hsv.v, {
+                const s = hueDragSV ? hueDragSV.s : (this.app.hsv?.s ?? 100);
+                const v = hueDragSV ? hueDragSV.v : (this.app.hsv?.v ?? 100);
+                this.commitWheelHsv(angle, s, v, {
                     deferSave: true,
                     dragBaseline: this._dragGroupBaseline
                 });
             };
-            hueSlider.onchange = () => this._flushDeferredSave();
+            hueSlider.onchange = () => {
+                clearHueDrag();
+                this._flushDeferredSave();
+            };
         }
 
         if (oklch2d) {
@@ -1591,7 +1642,7 @@ export class PaletteStudio {
                 const rect = oklch2d.getBoundingClientRect();
                 const rx = clamp((e.clientX - rect.left) / (rect.width || 1), 0, 1);
                 const ry = clamp((e.clientY - rect.top) / (rect.height || 1), 0, 1);
-                const target = this._ensureOklchTarget(this.getActiveBaseHex());
+                const target = this._oklchDragStart || this._ensureOklchTarget(this.getActivePickerHex());
                 const ws = this.app.palette.config.wheelSpace || 'ryb';
                 if (ws === 'oklab') {
                     const MAX_AB = 0.34;
@@ -1614,10 +1665,12 @@ export class PaletteStudio {
                 e.preventDefault();
                 e.stopPropagation();
                 this._beginDragGroupBaseline();
+                this._oklchDragStart = { ...this._ensureOklchTarget(this.getActivePickerHex()) };
                 try { oklch2d.setPointerCapture(e.pointerId); } catch (_) {}
                 updateFromOklch2D(e, true);
                 const onMove = (pe) => updateFromOklch2D(pe, true);
                 const onUp = (pe) => {
+                    this._oklchDragStart = null;
                     oklch2d.removeEventListener('pointermove', onMove);
                     oklch2d.removeEventListener('pointerup', onUp);
                     oklch2d.removeEventListener('pointercancel', onUp);
@@ -1637,17 +1690,19 @@ export class PaletteStudio {
                 const rect = oklch1d.getBoundingClientRect();
                 const ratio = clamp((e.clientX - rect.left) / (rect.width || 1), 0, 1);
                 const L = ratio * 100;
-                const target = this._ensureOklchTarget(this.getActiveBaseHex());
+                const target = this._oklch1dDragStart || this._ensureOklchTarget(this.getActivePickerHex());
                 this._commitOklchTarget(L, target.C, target.H, { deferSave, dragBaseline: this._dragGroupBaseline });
             };
             oklch1d.onpointerdown = (e) => {
                 e.preventDefault();
                 e.stopPropagation();
                 this._beginDragGroupBaseline();
+                this._oklch1dDragStart = { ...this._ensureOklchTarget(this.getActivePickerHex()) };
                 try { oklch1d.setPointerCapture(e.pointerId); } catch (_) {}
                 updateFromOklch1D(e, true);
                 const onMove = (pe) => updateFromOklch1D(pe, true);
                 const onUp = (pe) => {
+                    this._oklch1dDragStart = null;
                     oklch1d.removeEventListener('pointermove', onMove);
                     oklch1d.removeEventListener('pointerup', onUp);
                     oklch1d.removeEventListener('pointercancel', onUp);
@@ -1663,26 +1718,48 @@ export class PaletteStudio {
         }
 
         if (wheelValSlider) {
-            wheelValSlider.onpointerdown = () => this._beginDragGroupBaseline();
+            const clearWheelValDrag = () => { this._wheelValDragStart = null; };
+            wheelValSlider.onpointerdown = () => {
+                this._beginDragGroupBaseline();
+                const ws = this.app.palette.config.wheelSpace || 'ryb';
+                const pickerHex = this.getActivePickerHex();
+                if (ws === 'oklch' || ws === 'oklab') {
+                    this._wheelValDragStart = { ws, ...this._ensureOklchTarget(pickerHex) };
+                } else {
+                    this._wheelValDragStart = { ws, angle: this._getWheelAngle(pickerHex), s: this.app.hsv?.s ?? 100 };
+                }
+                window.addEventListener('pointerup', clearWheelValDrag, { once: true });
+                window.addEventListener('pointercancel', clearWheelValDrag, { once: true });
+            };
             wheelValSlider.oninput = (e) => {
                 const val = parseFloat(e.target.value);
                 const safeVal = Number.isFinite(val) ? val : 100;
                 const ws = this.app.palette.config.wheelSpace || 'ryb';
                 if (ws === 'oklch' || ws === 'oklab') {
-                    const target = this._ensureOklchTarget(this.getActiveBaseHex());
+                    const target = (this._wheelValDragStart && this._wheelValDragStart.ws === ws)
+                        ? this._wheelValDragStart
+                        : this._ensureOklchTarget(this.getActivePickerHex());
                     this._commitOklchTarget(safeVal, target.C, target.H, {
                         deferSave: true,
                         dragBaseline: this._dragGroupBaseline
                     });
                     return;
                 }
-                const angle = this._getWheelAngle();
-                this.commitWheelHsv(angle, this.app.hsv.s, safeVal, {
+                const angle = (this._wheelValDragStart && this._wheelValDragStart.ws === ws)
+                    ? this._wheelValDragStart.angle
+                    : this._getWheelAngle();
+                const s = (this._wheelValDragStart && this._wheelValDragStart.ws === ws)
+                    ? this._wheelValDragStart.s
+                    : (this.app.hsv?.s ?? 100);
+                this.commitWheelHsv(angle, s, safeVal, {
                     deferSave: true,
                     dragBaseline: this._dragGroupBaseline
                 });
             };
-            wheelValSlider.onchange = () => this._flushDeferredSave();
+            wheelValSlider.onchange = () => {
+                clearWheelValDrag();
+                this._flushDeferredSave();
+            };
         }
 
         if (geoCanvas) {
@@ -1696,19 +1773,31 @@ export class PaletteStudio {
                 const innerR = 0.72;
                 const dist = Math.hypot(nx, ny);
 
+                if (isStart) {
+                    const pickerHex = this.getActivePickerHex();
+                    const startOk = this._ensureOklchTarget(pickerHex);
+                    this._geoDragStart = {
+                        L: startOk.L,
+                        angle: this._getWheelAngle(pickerHex),
+                        s: this.app.hsv?.s ?? 100,
+                        v: this.app.hsv?.v ?? 100
+                    };
+                }
+
                 if (shape === 'wheel') {
                     if (isStart) this._dockDragMode = 'wheel';
                     let deg = Math.atan2(ny, nx) * (180 / Math.PI);
                     if (deg < 0) deg += 360;
                     const sat01 = clamp(dist / outerR, 0, 1);
                     if (wheelSpace === 'oklch' || wheelSpace === 'oklab') {
-                        const target = this._ensureOklchTarget(this.getActiveBaseHex());
-                        this._commitOklchTarget(target.L, sat01 * 0.34, deg, {
+                        const baseL = this._geoDragStart ? this._geoDragStart.L : this._ensureOklchTarget(this.getActivePickerHex()).L;
+                        this._commitOklchTarget(baseL, sat01 * 0.34, deg, {
                             deferSave: true,
                             dragBaseline: this._dragGroupBaseline
                         });
                     } else {
-                        this.commitWheelHsv(deg, sat01 * 100, this.app.hsv?.v ?? 100, {
+                        const baseV = this._geoDragStart ? this._geoDragStart.v : (this.app.hsv?.v ?? 100);
+                        this.commitWheelHsv(deg, sat01 * 100, baseV, {
                             deferSave: true,
                             dragBaseline: this._dragGroupBaseline
                         });
@@ -1723,7 +1812,9 @@ export class PaletteStudio {
                 if (this._dockDragMode === 'ring') {
                     let deg = Math.atan2(ny, nx) * (180 / Math.PI);
                     if (deg < 0) deg += 360;
-                    this.commitWheelHsv(deg, this.app.hsv.s, this.app.hsv.v, {
+                    const s = this._geoDragStart ? this._geoDragStart.s : (this.app.hsv?.s ?? 100);
+                    const v = this._geoDragStart ? this._geoDragStart.v : (this.app.hsv?.v ?? 100);
+                    this.commitWheelHsv(deg, s, v, {
                         deferSave: true,
                         dragBaseline: this._dragGroupBaseline
                     });
@@ -1731,13 +1822,14 @@ export class PaletteStudio {
                     const halfSide = (innerR - 0.07) * Math.SQRT1_2;
                     const s = clamp(((nx + halfSide) / (2 * halfSide)) * 100, 0, 100);
                     const v = clamp((1 - (ny + halfSide) / (2 * halfSide)) * 100, 0, 100);
-                    this.commitWheelHsv(this._getWheelAngle(), s, v, {
+                    const wheelAngle = this._geoDragStart ? this._geoDragStart.angle : this._getWheelAngle();
+                    this.commitWheelHsv(wheelAngle, s, v, {
                         deferSave: true,
                         dragBaseline: this._dragGroupBaseline
                     });
                 } else if (this._dockDragMode === 'tri') {
                     // Stationary triangle (Pure Hue right, White top-left, Black bottom-left)
-                    const wheelAngle = this._getWheelAngle();
+                    const wheelAngle = this._geoDragStart ? this._geoDragStart.angle : this._getWheelAngle();
                     const rTri = innerR - 0.05;
                     const cos60 = 0.5;
                     const sin60 = 0.8660254037844386;
@@ -1768,6 +1860,7 @@ export class PaletteStudio {
                 const onMove = (pe) => handleGeoPointer(pe, false);
                 const onUp = (pe) => {
                     this._dockDragMode = null;
+                    this._geoDragStart = null;
                     geoCanvas.removeEventListener('pointermove', onMove);
                     geoCanvas.removeEventListener('pointerup', onUp);
                     geoCanvas.removeEventListener('pointercancel', onUp);
@@ -1802,7 +1895,8 @@ export class PaletteStudio {
     }
 
     syncColorUI(hex, { preserveHsv = false, deferUi = false, displayHex = null } = {}) {
-        const clean = normalizeHex(hex, this.getActiveBaseHex());
+        const clean = normalizeHex(hex, this.getActivePickerHex());
+        this._activePickerHex = clean;
         const shownHex = normalizeHex(displayHex || this.app.engine?.brush?.color || clean, clean);
         const oklchTarget = this._ensureOklchTarget(clean);
 
@@ -1812,7 +1906,7 @@ export class PaletteStudio {
         }
 
         const wheelSpace = this.app.palette.config.wheelSpace || 'ryb';
-        const wheelAngle = this._getWheelAngle();
+        const wheelAngle = this._getWheelAngle(clean);
         const shape = this.app.palette.config.pickerShape || 'sv-square';
 
         if (shape === 'sv-square') {
@@ -2172,7 +2266,8 @@ export class PaletteStudio {
         const scale = size / 200;
         const shape = this.app.palette.config.pickerShape;
         const wheelSpace = this.app.palette.config.wheelSpace || 'ryb';
-        const target = oklchTarget || this._ensureOklchTarget(this.getActiveHex());
+        const activePicker = this.getActivePickerHex();
+        const target = oklchTarget || this._ensureOklchTarget(activePicker);
 
         ctx.clearRect(0, 0, size, size);
         ctx.imageSmoothingEnabled = true;
@@ -2197,8 +2292,11 @@ export class PaletteStudio {
             }
 
             const c = this.app.palette.baseColors;
+            const activeBase = normalizeHex(c[this.app.palette.activeIndex], '#000000');
+            const isDetached = Boolean(this._pickerDetachedFromAnchor && activePicker !== activeBase);
+
             for (let i = c.length - 1; i >= 0; i--) {
-                const isAct = (i === this.app.palette.activeIndex);
+                const isAct = !isDetached && (i === this.app.palette.activeIndex);
                 let ang, rPx;
                 if (isOkWheel) {
                     let lch;
@@ -2213,8 +2311,8 @@ export class PaletteStudio {
                 } else {
                     const rgb = hexToRgb(c[i]);
                     const wh = rgbToWheelHsv(rgb.r, rgb.g, rgb.b, wheelSpace);
-                    ang = wh.h * (Math.PI / 180);
-                    rPx = (wh.s / 100) * outerPx;
+                    ang = (isAct ? wheelAngle : wh.h) * (Math.PI / 180);
+                    rPx = ((isAct ? (this.app.hsv?.s ?? wh.s) : wh.s) / 100) * outerPx;
                 }
                 const px = half + Math.cos(ang) * rPx;
                 const py = half + Math.sin(ang) * rPx;
@@ -2233,6 +2331,39 @@ export class PaletteStudio {
                 ctx.fillStyle = c[i];
                 ctx.fill();
                 ctx.lineWidth = (isAct ? 1.9 : 1.1) * scale;
+                ctx.strokeStyle = '#ffffff';
+                ctx.stroke();
+                ctx.lineWidth = 0.95 * scale;
+                ctx.strokeStyle = '#000000';
+                ctx.stroke();
+            }
+
+            if (isDetached) {
+                let ang, rPx;
+                if (isOkWheel) {
+                    ang = target.H * (Math.PI / 180);
+                    rPx = clamp(target.C / 0.34, 0, 1) * outerPx;
+                } else {
+                    const rgb = hexToRgb(activePicker);
+                    const wh = rgbToWheelHsv(rgb.r, rgb.g, rgb.b, wheelSpace);
+                    ang = wheelAngle * (Math.PI / 180);
+                    rPx = ((this.app.hsv?.s ?? wh.s) / 100) * outerPx;
+                }
+                const px = half + Math.cos(ang) * rPx;
+                const py = half + Math.sin(ang) * rPx;
+
+                ctx.beginPath();
+                ctx.moveTo(half, half);
+                ctx.lineTo(px, py);
+                ctx.strokeStyle = val01 < 0.45 ? '#ffffff' : '#000000';
+                ctx.lineWidth = 1.6 * scale;
+                ctx.stroke();
+
+                ctx.beginPath();
+                ctx.arc(px, py, 5.6 * scale, 0, Math.PI * 2);
+                ctx.fillStyle = activePicker;
+                ctx.fill();
+                ctx.lineWidth = 1.9 * scale;
                 ctx.strokeStyle = '#ffffff';
                 ctx.stroke();
                 ctx.lineWidth = 0.95 * scale;
@@ -2408,7 +2539,7 @@ export class PaletteStudio {
         const container = document.getElementById('palette-live-sliders');
         if (!container) return;
         const packs = SLIDER_PACKS.filter(p => this.app.palette.config.sliderGroups[p.id]);
-        this._mountSliderPacks(container, packs, this.getActiveHex(), { compact: true });
+        this._mountSliderPacks(container, packs, this.getActivePickerHex(), { compact: true });
     }
 
     _mountSliderPacks(container, packs, hex, { compact = true } = {}) {
@@ -2478,7 +2609,7 @@ export class PaletteStudio {
             const ratio = clamp((e.clientX - rect.left) / (rect.width || 1), 0, 1);
             const dragRef = this._activeSliderDrag && this._activeSliderDrag.key === desc.key
                 ? this._activeSliderDrag.startHex
-                : this.getActiveBaseHex();
+                : this.getActivePickerHex();
             const packId = desc.key.split('-')[0].replace('paint', 'painterly');
             const dragOk = (this._activeSliderDrag && this._activeSliderDrag.key === desc.key)
                 ? this._activeSliderDrag.startOklch
@@ -2527,7 +2658,7 @@ export class PaletteStudio {
             e.preventDefault();
             e.stopPropagation();
             this._beginDragGroupBaseline();
-            const activeHex = this.getActiveBaseHex();
+            const activeHex = this.getActivePickerHex();
             this._activeSliderDrag = {
                 key: desc.key,
                 startHex: activeHex,
@@ -2545,7 +2676,7 @@ export class PaletteStudio {
                 track.removeEventListener('lostpointercapture', onUp);
                 try { if (pe?.pointerId !== undefined) track.releasePointerCapture(pe.pointerId); } catch (_) {}
                 this._flushDeferredSave();
-                this.syncColorUI(this.getActiveBaseHex(), { preserveHsv: true, displayHex: this.getActiveHex() });
+                this.syncColorUI(this.getActivePickerHex(), { preserveHsv: true, displayHex: this.getActiveHex() });
             };
             track.addEventListener('pointermove', onMove);
             track.addEventListener('pointerup', onUp);
@@ -2635,7 +2766,7 @@ export class PaletteStudio {
                 this.activeTab = btn.dataset.csTab || 'space';
                 modal.querySelectorAll('.cs-tab-btn').forEach(b => b.classList.toggle('active-tool', b === btn));
                 modal.querySelectorAll('.cs-tab-pane').forEach(p => p.classList.toggle('hidden', p.dataset.csPane !== this.activeTab));
-                const hex = this.getActiveHex();
+                const hex = this.getActivePickerHex();
                 if (this.activeTab === 'space') {
                     this._updateSliderContainerValues(document.getElementById('studio-quick-sliders'), hex);
                 } else if (this.activeTab === 'sliders') {
@@ -2753,7 +2884,7 @@ export class PaletteStudio {
                     wheelCanvas.removeEventListener('lostpointercapture', onUp);
                     try { if (pe?.pointerId !== undefined) wheelCanvas.releasePointerCapture(pe.pointerId); } catch (_) {}
                     this._flushDeferredSave();
-                    this.syncColorUI(this.getActiveBaseHex(), { displayHex: this.getActiveHex() });
+                    this.syncColorUI(this.getActivePickerHex(), { displayHex: this.getActiveHex() });
                 };
                 wheelCanvas.addEventListener('pointermove', onMove);
                 wheelCanvas.addEventListener('pointerup', onUp);
@@ -2820,7 +2951,8 @@ export class PaletteStudio {
                 this.app.palette.config.symmetry = symSelect.value;
                 if (symSelect.value !== 'custom') {
                     this.app.palette.applySymmetry(0);
-                    this.app.setColor(this.app.palette.baseColors[this.app.palette.activeIndex]);
+                    const bAct = this.app.palette.baseColors[this.app.palette.activeIndex];
+                    this.app.setColor(this.app.palette.getEffectiveHex(bAct), { baseHex: bAct, detachedFromAnchor: false });
                 }
                 this._onStudioMutated();
             });
@@ -2861,7 +2993,8 @@ export class PaletteStudio {
                         }
                     }
                 }
-                this.app.setColor(this.app.palette.baseColors[this.app.palette.activeIndex]);
+                const bAct = this.app.palette.baseColors[this.app.palette.activeIndex];
+                this.app.setColor(this.app.palette.getEffectiveHex(bAct), { baseHex: bAct, detachedFromAnchor: false });
                 this._onStudioMutated();
             });
         });
@@ -2955,7 +3088,8 @@ export class PaletteStudio {
                 }
                 this._disarmResetBtn();
                 this.app.palette.resetDefaults();
-                this.app.setColor(this.app.palette.baseColors[0]);
+                const b0 = this.app.palette.baseColors[0];
+                this.app.setColor(this.app.palette.getEffectiveHex(b0), { baseHex: b0, detachedFromAnchor: false });
                 this.app.syncCanvasMixMode?.();
                 this._onStudioMutated({ rebuildSliders: true });
                 this.app._status?.('COLOR STUDIO RESET TO DEFAULTS');
@@ -2993,7 +3127,7 @@ export class PaletteStudio {
             this.renderDockedSliders();
         }
         this.app._renderPalette();
-        this.syncColorUI(this.getActiveHex());
+        this.syncColorUI(this.getActivePickerHex(), { displayHex: this.getActiveHex() });
         this.renderStudioControls();
         this.renderStudioDynamicSections();
     }
@@ -3052,7 +3186,7 @@ export class PaletteStudio {
         }
 
         // Rebuild Studio Quick Sliders & Lab Sliders
-        const hex = this.getActiveHex();
+        const hex = this.getActivePickerHex();
         const checkedPacks = SLIDER_PACKS.filter(p => cfg.sliderGroups[p.id]);
         this._mountSliderPacks(
             document.getElementById('studio-quick-sliders'),
@@ -3223,7 +3357,7 @@ export class PaletteStudio {
             card.onclick = () => {
                 palette.activeIndex = idx;
                 const curHex = palette.baseColors[idx];
-                this.app.setColor(curHex);
+                this.app.setColor(palette.getEffectiveHex(curHex), { baseHex: curHex, detachedFromAnchor: false });
                 this.app._renderPalette();
                 this.renderStudioDynamicSections({ includeHeavy: false });
             };
@@ -3409,7 +3543,7 @@ export class PaletteStudio {
                         const baseCol = sw._baseSwatchColor || item.baseColor || col;
                         if (item.type === 'main') {
                             this.app.palette.activeIndex = item.index;
-                            this.app.setColor(col, { baseHex: baseCol });
+                            this.app.setColor(col, { baseHex: baseCol, detachedFromAnchor: false });
                             this.app._renderPalette();
                             this.renderStudioDynamicSections({ includeHeavy: false });
                         } else {
@@ -3584,7 +3718,7 @@ export class PaletteStudio {
             card.onclick = () => {
                 this.app.palette.loadPreset(p);
                 const b0 = this.app.palette.baseColors[0];
-                this.app.setColor(this.app.palette.getEffectiveHex(b0), { baseHex: b0 });
+                this.app.setColor(this.app.palette.getEffectiveHex(b0), { baseHex: b0, detachedFromAnchor: false });
                 this._onStudioMutated({ rebuildSliders: true });
             };
             bar.appendChild(card);

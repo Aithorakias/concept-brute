@@ -4,7 +4,7 @@ import { TOOLS, LAYERS_COUNT, SECTOR_SIZE } from './constants.js';
 import { PaletteManager, PaletteStudio } from './paletteManager.js';
 import { TipManager } from './tipManager.js';
 import { ImgHandler } from './imgHandler.js';
-import { hexToRgb, rgbToHex, rgbToHsv, hsvToRgb, isCanvasEmpty } from './colorUtils.js';
+import { hexToRgb, rgbToHex, normalizeHex, rgbToHsv, hsvToRgb, isCanvasEmpty } from './colorUtils.js';
 import { setupUI } from './uiManager.js';
 import { 
   initProjectSystem, 
@@ -64,8 +64,7 @@ class App {
     this.keybindsUI = new KeybindsModalController(this, this.keybinds);
     setupIgnoreSystem(this.engine);
     this.engine.onColorPicked = (color) => {
-        this.setColor(color);
-        this._updateHSVFromHex(color);
+        this.setColor(color, { detachedFromAnchor: true });
     };
     this.engine.onStatus = (text) => this._status(text);
     this.engine.onDrawEnd = () => {
@@ -95,8 +94,7 @@ class App {
         this._renderPalette();
         if (colors.length > 0) {
             const eff0 = this.palette.getEffectiveHex(colors[0]);
-            this.setColor(eff0, { baseHex: colors[0] });
-            this._updateHSVFromHex(colors[0]);
+            this.setColor(eff0, { baseHex: colors[0], detachedFromAnchor: false });
         }
         this._status('PALETTE UPDATED (6 SELECTED)');
         this._updateRefImageList();
@@ -3393,11 +3391,13 @@ class App {
     // Retrieve last color value without triggering a redundant write
     const baseActive = this.palette.baseColors[this.palette.activeIndex] || this.palette.baseColors[0];
     const effectiveActive = this.palette.getEffectiveHex(baseActive);
+    const savedLast = (settings && settings['lastColor']) ? normalizeHex(settings['lastColor'], null) : null;
     const lastColor = this.giEngine?.isEnabled()
         ? effectiveActive
-        : ((settings && settings['lastColor']) || effectiveActive);
-    this.setColor(lastColor, { skipSave: true, baseHex: this.giEngine?.isEnabled() ? baseActive : lastColor });
-    this._updateHSVFromHex(this.giEngine?.isEnabled() ? baseActive : lastColor);
+        : (savedLast || effectiveActive);
+    const initPickerHex = this.giEngine?.isEnabled() ? baseActive : lastColor;
+    const isDetached = !this.giEngine?.isEnabled() && Boolean(savedLast && savedLast !== normalizeHex(baseActive, '#000000'));
+    this.setColor(lastColor, { skipSave: true, baseHex: initPickerHex, detachedFromAnchor: isDetached });
     
     // 5. RESTORE LAST SELECTED TOOL & APPLY BRUSH (Sync UI sliders)
     try {
@@ -4212,8 +4212,7 @@ class App {
                   s.title = `Use color ${c}`;
                   s.onclick = (e) => {
                       e.stopPropagation();
-                      this.setColor(c);
-                      this._updateHSVFromHex(c);
+                      this.setColor(c, { detachedFromAnchor: true });
                       this._status(`COLOR SET: ${c}`);
                   };
                   palPreview.appendChild(s);
@@ -4327,19 +4326,18 @@ class App {
                 const baseCol = swatch._baseSwatchColor || item.baseColor || col;
                 if (item.type === 'main') {
                     this.palette.activeIndex = item.index;
-                    this._updateHSVFromHex(baseCol);
-                    this.setColor(col, { baseHex: baseCol });
+                    this.setColor(col, { baseHex: baseCol, detachedFromAnchor: false });
                     this._renderPalette();
                     this.paletteStudio?.renderStudioDynamicSections({ includeHeavy: false });
                 } else if (e.shiftKey) {
                     // Shift+Click promotes generated swatch into active main anchor
                     this.palette.setBaseColor(this.palette.activeIndex, baseCol);
-                    this.setColor(col, { baseHex: baseCol });
+                    this.setColor(col, { baseHex: baseCol, detachedFromAnchor: false });
                     this._renderPalette();
                     this.storage?.saveSetting('palette', this.palette.getSerializedState());
                     this.paletteStudio?.renderStudioDynamicSections({ includeHeavy: false });
                 } else {
-                    this.setColor(col, { baseHex: baseCol });
+                    this.setColor(col, { baseHex: baseCol, detachedFromAnchor: true });
                 }
             };
 
@@ -4592,9 +4590,11 @@ class App {
     if (!shouldUpdatePalette) return;
 
     this._renderPalette();
-    const baseActive = this.palette.baseColors[this.palette.activeIndex] || this.palette.baseColors[0];
-    const effActive = this.palette.getEffectiveHex(baseActive);
-    this.setColor(effActive, { skipSave: true, baseHex: baseActive });
+    if (!this.paletteStudio?._pickerDetachedFromAnchor) {
+      const baseActive = this.palette.baseColors[this.palette.activeIndex] || this.palette.baseColors[0];
+      const effActive = this.palette.getEffectiveHex(baseActive);
+      this.setColor(effActive, { skipSave: true, baseHex: baseActive, detachedFromAnchor: false });
+    }
     if (this.paletteStudio?.isOpen()) {
       this.paletteStudio.renderStudioDynamicSections({ includeHeavy: false });
     }
@@ -4606,7 +4606,7 @@ class App {
 
     this.palette.setBaseColor(this.palette.activeIndex, hex);
     const effHex = this.palette.getEffectiveHex(hex);
-    this.setColor(effHex, { baseHex: hex });
+    this.setColor(effHex, { baseHex: hex, detachedFromAnchor: false });
     this._renderPalette();
     this._updateColorUI({ pickerHex: hex, displayHex: effHex });
     this.palette.saveProjectPalette(this.currentProjectId);
@@ -4621,7 +4621,7 @@ class App {
 
   _updateColorUI(opts = {}) {
     if (this.paletteStudio && this.paletteStudio._initialized) {
-        const pickerTarget = opts.pickerHex || this.palette.baseColors[this.palette.activeIndex] || this.engine?.brush?.color;
+        const pickerTarget = opts.pickerHex || this.paletteStudio.getActivePickerHex() || this.engine?.brush?.color;
         this.paletteStudio.syncColorUI(pickerTarget, opts);
         return;
     }
@@ -5947,17 +5947,26 @@ class App {
     }
   }
 
-  setColor(color, { skipSave = false, preserveHsv = false, deferUi = false, baseHex = null } = {}) {
+  setColor(color, { skipSave = false, preserveHsv = false, deferUi = false, baseHex = null, detachedFromAnchor = null } = {}) {
     this.engine.brush.color = color;
     const preview = document.getElementById('current-color-preview');
     if (preview) preview.style.backgroundColor = color;
     
     if (!skipSave && this.storage) this.storage.saveSetting('lastColor', color);
 
-    const pickerTarget = baseHex || color;
+    const pickerTarget = normalizeHex(baseHex || color, '#000000');
     if (!preserveHsv) {
         const rgb = hexToRgb(pickerTarget);
         this.hsv = rgbToHsv(rgb.r, rgb.g, rgb.b);
+        if (this.paletteStudio && this.paletteStudio._ringAngleState?.hex !== pickerTarget) {
+            this.paletteStudio._ringAngleState = null;
+        }
+    }
+    if (this.paletteStudio) {
+        this.paletteStudio._activePickerHex = pickerTarget;
+        if (detachedFromAnchor !== null) {
+            this.paletteStudio._pickerDetachedFromAnchor = !!detachedFromAnchor;
+        }
     }
     this._updateColorUI({ deferUi, pickerHex: pickerTarget, displayHex: color });
     this.scheduleTipWarmup(50);
