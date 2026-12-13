@@ -963,7 +963,7 @@
             <button class="settings-tab" data-tab="projects">PRJ</button>
             <button class="settings-tab" data-tab="data">DATA</button>
             <button class="settings-tab" data-tab="perf">PERF</button>
-            <button class="settings-tab" data-tab="info">INFO</button>
+            <button class="settings-tab" data-tab="info">KEYS</button>
           </div>
 
           <div class="panel-content settings-main" style="flex-grow: 1; overflow-y: auto;">
@@ -1381,8 +1381,13 @@
              </div>
 
              <div id="tab-info" class="tab-pane">
+                 <div class="keys-tab-hero">
+                    <button id="btn-open-keybinds-modal" type="button" class="brutal-btn full-width keys-change-btn">CHANGE KEYBINDS</button>
+                    <div id="keys-tab-status-line" class="keys-tab-status">DEFAULT PRESET · 2 SLOTS/ACTION</div>
+                 </div>
+                 <div class="settings-divider"></div>
                  <label class="settings-label">TOOLS &amp; BRUSH HOTKEYS</label>
-                 <div class="hotkey-list" style="font-size: 9px; line-height: 1.55;">
+                 <div id="keys-summary-tools" class="hotkey-list" style="font-size: 9px; line-height: 1.55;">
                     <div class="hotkey-item"><span>[1] / [2]</span> <span>PAINT / WIREFRAME</span></div>
                     <div class="hotkey-item"><span>[3] or [L]</span> <span>LASSO SELECT</span></div>
                     <div class="hotkey-item"><span>[4]</span> <span>SMUDGE</span></div>
@@ -1404,7 +1409,7 @@
 
                  <div class="settings-divider"></div>
                  <label class="settings-label">VIEW, SELECTION &amp; HISTORY</label>
-                 <div class="hotkey-list" style="font-size: 9px; line-height: 1.55;">
+                 <div id="keys-summary-view" class="hotkey-list" style="font-size: 9px; line-height: 1.55;">
                     <div class="hotkey-item"><span>[SPACE]</span> <span>PAN (OR 2-FINGER)</span></div>
                     <div class="hotkey-item"><span>[Z + DRAG / WHEEL]</span> <span>ZOOM (OR PINCH)</span></div>
                     <div class="hotkey-item"><span>[R + DRAG]</span> <span>ROTATE (2x R RESET)</span></div>
@@ -3977,6 +3982,110 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- CUSTOM KEYBINDS & IGNORE LIST MODAL -->
+    <div id="modal-keybinds" class="ui-panel hidden" style="width: 92vw; max-width: 1040px; height: 88vh; max-height: 750px; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10009; box-shadow: 12px 12px 0 0 #000; overflow: hidden; display: flex; flex-direction: column;">
+        <div id="handle-keybinds" class="panel-handle" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: #000; color: #fff;">
+            <span class="panel-title" style="font-weight: 950; letter-spacing: 1px; font-size: 11px;">KEYBINDS · CUSTOM HOTKEY DESIGNER</span>
+            <div style="display: flex; align-items: center; gap: 6px;">
+                <span id="kb-unsaved-badge" class="kb-unsaved-badge hidden">UNSAVED CHANGES</span>
+                <button id="btn-close-keybinds" type="button" class="mini-btn" style="background: #fff; color: #000; border: 1px solid #000; font-weight: 950; font-size: 10px; padding: 2px 6px; cursor: pointer;">X</button>
+            </div>
+        </div>
+
+        <div class="kb-toolbar">
+            <div class="kb-subtabs">
+                <button id="btn-kb-tab-binds" type="button" class="kb-subtab active">KEYBINDS</button>
+                <button id="btn-kb-tab-ignore" type="button" class="kb-subtab">IGNORE LIST</button>
+            </div>
+
+            <div id="kb-filter-bar" class="kb-filter-bar">
+                <input id="kb-search-input" type="text" class="kb-search-input" placeholder="FILTER ACTION OR KEY (E.G. CTRL+Z, LASSO)...">
+            </div>
+
+            <div class="kb-toolbar-actions">
+                <button id="btn-kb-check-conflicts" type="button" class="kb-act-btn">CHECK FOR CONFLICTS</button>
+                <button id="btn-kb-reset-all" type="button" class="kb-act-btn">RETURN ALL TO DEFAULT</button>
+                <button id="btn-kb-cancel" type="button" class="kb-act-btn">CANCEL</button>
+                <button id="btn-kb-save" type="button" class="kb-act-btn kb-save-btn">SAVE</button>
+            </div>
+        </div>
+
+        <div id="kb-capture-dock" class="kb-capture-dock hidden">
+            <div class="kb-capture-top">
+                <span id="kb-capture-title" class="kb-capture-title">LISTENING...</span>
+                <div class="kb-capture-controls">
+                    <div id="kb-gesture-chips" class="kb-gesture-chips">
+                        <button type="button" data-gesture="press" class="kb-gchip">PRESS</button>
+                        <button type="button" data-gesture="drag" class="kb-gchip">+DRAG</button>
+                        <button type="button" data-gesture="hold" class="kb-gchip">HOLD</button>
+                        <button type="button" data-gesture="double" class="kb-gchip">2x TAP</button>
+                        <button type="button" data-gesture="wheel" class="kb-gchip">+WHEEL</button>
+                    </div>
+                    <button id="btn-kb-capture-clear" type="button" class="kb-act-btn">CLEAR SLOT</button>
+                    <button id="btn-kb-capture-esc" type="button" class="kb-act-btn hidden">SET ESC</button>
+                    <button id="btn-kb-capture-cancel" type="button" class="kb-act-btn">CANCEL</button>
+                </div>
+            </div>
+            <div class="kb-capture-bottom">
+                <div id="kb-capture-preview" class="kb-capture-preview">PRESS KEY OR COMBO (CTRL+Z, SHIFT+1, CTRL+SHIFT+S)... OR HOLD KEY + DRAG PAD</div>
+                <div id="kb-drag-pad" class="kb-drag-pad" title="Hold any key and drag inside this pad to record KEY+DRAG, or hold modifier + scroll for +WHEEL">HOLD KEY + DRAG HERE (OR +WHEEL)</div>
+            </div>
+        </div>
+
+        <div id="kb-conflict-banner" class="kb-conflict-banner hidden"></div>
+
+        <!-- KEYBINDS TABLE VIEW -->
+        <div id="kb-view-binds" class="kb-view-pane">
+            <div id="kb-category-pills" class="kb-category-pills"></div>
+            <div class="kb-table-header">
+                <div>ACTION / TOOL</div>
+                <div>CONTEXT</div>
+                <div>KEYBIND 1</div>
+                <div>KEYBIND 2</div>
+                <div>DEFAULT</div>
+            </div>
+            <div id="kb-binds-body" class="kb-binds-body"></div>
+        </div>
+
+        <!-- BROWSER IGNORE LIST VIEW -->
+        <div id="kb-view-ignore" class="kb-view-pane kb-ignore-pane hidden">
+            <div class="kb-ignore-topcard">
+                <div>
+                    <div class="kb-ignore-heading">BROWSER IGNORE / BLOCK LIST</div>
+                    <div class="kb-ignore-sub">Keys listed here call <code>preventDefault()</code> in capture phase so browser shortcuts (new tab, find, bookmark, quick-find, history back) do not hijack your strokes. DevTools (F11 / F12 / Ctrl+Shift+I/J/N) stay unlocked.</div>
+                </div>
+                <div class="kb-ignore-topactions">
+                    <label class="kb-auto-ignore-label">
+                        <input id="kb-auto-ignore-custom" type="checkbox" checked>
+                        <span>AUTO-ADD CUSTOM KEYBINDS TO IGNORE</span>
+                    </label>
+                    <button id="btn-kb-add-ignore" type="button" class="kb-act-btn kb-save-btn">+ ADD KEY TO IGNORE LIST</button>
+                    <button id="btn-kb-clear-ignores" type="button" class="kb-act-btn">CLEAR MANUAL</button>
+                </div>
+            </div>
+
+            <div class="kb-ignore-section">
+                <div class="kb-category-title">AUTO-PROTECTED CUSTOM KEYBINDS</div>
+                <div id="kb-auto-ignore-preview" class="kb-auto-ignore-preview"></div>
+            </div>
+
+            <div class="kb-ignore-section">
+                <div class="kb-category-title">USER MANUAL IGNORE RULES</div>
+                <div id="kb-user-ignore-list" class="kb-ignore-list"></div>
+            </div>
+
+            <div class="kb-ignore-section">
+                <div class="kb-category-title">CORE SYSTEM PROTECTIONS (ALWAYS ACTIVE)</div>
+                <div id="kb-core-ignore-list" class="kb-ignore-list"></div>
+            </div>
+        </div>
+
+        <div class="kb-footer">
+            <span class="kb-footer-tip">CLICK ANY SLOT TO REBIND · DECOUPLED MODES (E.G. T TRANSFORM vs T+DRAG OPACITY) DO NOT CONFLICT</span>
+            <span id="kb-footer-summary" class="kb-footer-summary">0 MODIFIED</span>
+        </div>
     </div>
 
     <!-- HIDDEN DUMMY CONTAINER FOR REFERENCE  CODE EXPECTATIONS -->

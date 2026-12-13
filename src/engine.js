@@ -104,6 +104,7 @@ export class Engine {
     this.pan = { x: 0, y: 0 };
     this.rotation = 0; // In radians
     this.keys = {};
+    this.heldCodes = {};
     this.lastRKeyTime = 0;
     this.isMouseDown = false;
     this._isLoadingProject = false;
@@ -501,7 +502,32 @@ export class Engine {
       this.shiftOrigin = null;
       this.shiftLockAxis = null;
       this.keys = {};
+      this.heldCodes = {};
       this._updateCursor();
+  }
+
+  _isActionKeyHeld(actionId, e = null) {
+      const kb = this.app?.keybinds;
+      if (kb && typeof kb.isActionHeld === 'function') {
+          return kb.isActionHeld(actionId, this.keys, this.heldCodes, e);
+      }
+      if (actionId === 'view_pan_drag') return Boolean(this.keys[' ']);
+      if (actionId === 'view_zoom_drag') return Boolean(this.keys['z']);
+      if (actionId === 'view_rotate_drag') return Boolean(this.keys['r']);
+      if (actionId === 'sel_drag_opacity') return Boolean(this.keys['t']);
+      if (actionId === 'eyedropper_hold' || actionId === 'lasso_sub_hold' || actionId === 'gizmo_scale_nonuniform') return Boolean(this.keys['alt'] || e?.altKey);
+      if (actionId === 'stroke_axis_lock' || actionId === 'lasso_add_hold' || actionId === 'gizmo_rotate_snap' || actionId === 'ref_move_scale_drag') return Boolean(this.keys['shift'] || e?.shiftKey);
+      if (actionId === 'sel_move_ctrl_drag') return Boolean(this.keys['control'] || this.keys['meta'] || e?.ctrlKey || e?.metaKey);
+      if (actionId === 'ref_move_rotate_drag') return Boolean(this.keys['alt'] || this.keys['control'] || this.keys['meta'] || e?.altKey || e?.ctrlKey || e?.metaKey);
+      return false;
+  }
+
+  _matchesWheelAction(actionId, e) {
+      const kb = this.app?.keybinds;
+      if (kb && typeof kb.matchesWheel === 'function') {
+          return kb.matchesWheel(actionId, e, this.keys, this.heldCodes);
+      }
+      return Boolean(e && e.ctrlKey);
   }
 
   _releaseCachedCanvases() {
@@ -1368,7 +1394,7 @@ export class Engine {
             return;
         }
 
-        if (this.isCapturingTip && e.button !== 1 && !this.keys[' ']) {
+        if (this.isCapturingTip && e.button !== 1 && !this._isActionKeyHeld('view_pan_drag', e)) {
             this._tipCaptureDrag = {
                 pointerId: e.pointerId,
                 startX: e.clientX,
@@ -1384,7 +1410,7 @@ export class Engine {
         this.isMouseDown = true;
         this._activeStrokePointerId = e.pointerId;
         this._activeStrokePointerType = e.pointerType;
-        if (e.button === 1 || this.keys[' ']) { // Middle click or Space
+        if (e.button === 1 || this._isActionKeyHeld('view_pan_drag', e)) { // Middle click or Pan Key
             this.isPanning = true;
             this.lastMousePos = { x: e.clientX, y: e.clientY };
             this._updateCursor();
@@ -1515,7 +1541,8 @@ export class Engine {
       }
 
       // Enqueue high-Hz active pointermove samples into a rAF-drained buffer (never submit WebGL draw commands synchronously on pointermove)
-      const isActiveInteraction = this.isDrawing || this.isPanning || this.isZooming || (this.keys['r'] && this.isMouseDown);
+      const isRotatingNow = this._isActionKeyHeld('view_rotate_drag', e) && this.isMouseDown;
+      const isActiveInteraction = this.isDrawing || this.isPanning || this.isZooming || isRotatingNow;
       if (!isActiveInteraction) {
           this._handleHoverPointerMove(e);
           return;
@@ -1525,7 +1552,7 @@ export class Engine {
           this.lazyMouse?.isDragging &&
           !this.isPanning &&
           !this.isZooming &&
-          !(this.keys['r'] && this.isMouseDown) &&
+          !isRotatingNow &&
           !this._isMovingSelection &&
           !this._stencilGizmoDrag &&
           !this._gizmoDrag &&
@@ -1649,7 +1676,7 @@ export class Engine {
             this._drawSelectionViz();
             return;
         }
-        if (this.isPanning || this.isZooming || this.isDrawing || (this.keys['r'] && this.isMouseDown)) {
+        if (this.isPanning || this.isZooming || this.isDrawing || (this._isActionKeyHeld('view_rotate_drag', e) && this.isMouseDown)) {
             this._flushActiveMoveQueueSync();
         }
         this.isMouseDown = false;
@@ -1727,6 +1754,7 @@ export class Engine {
             this.captureReticle.style.height = '0px';
         }
         this.keys = {};
+        this.heldCodes = {};
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
         this._updateCursor();
@@ -1757,6 +1785,9 @@ export class Engine {
     });
        
     window.addEventListener('keydown', (e) => {
+        if (this.app?.keybindsUI?.isOpen || this.app?.keybinds?.isRecordingModal) {
+            return;
+        }
         const active = document.activeElement;
         if (
             active &&
@@ -1773,44 +1804,78 @@ export class Engine {
             e.preventDefault();
         }
 
-        if (key === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-            if (e.repeat) return;
-            const now = performance.now();
-            if (now - this.lastRKeyTime < 300) {
+        const kb = this.app?.keybinds;
+        const rotResetMode = kb?.matchesAnyGesture?.('view_rotate_reset', e, ['double', 'press'])
+            || ((key === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey) ? 'double' : null);
+        if (rotResetMode && !e.repeat) {
+            if (rotResetMode === 'press') {
                 this.setRotation(0);
                 if ((this.cursorOverlay && this.cursorOverlay.visible) || (this._gpuBrushCursor && this._gpuBrushCursor.visible)) {
                     this._updateBrushCursor();
                 }
                 this._status('ROTATION RESET');
+            } else {
+                const now = performance.now();
+                if (now - this.lastRKeyTime < 300) {
+                    this.setRotation(0);
+                    if ((this.cursorOverlay && this.cursorOverlay.visible) || (this._gpuBrushCursor && this._gpuBrushCursor.visible)) {
+                        this._updateBrushCursor();
+                    }
+                    this._status('ROTATION RESET');
+                }
+                this.lastRKeyTime = now;
             }
-            this.lastRKeyTime = now;
         }
 
-        if ((!e.ctrlKey && !e.metaKey && !e.altKey) || key === 'control' || key === 'meta' || key === 'alt' || key === 'shift') {
-            this.keys[key] = true;
-        }
+        this.keys[key] = true;
+        if (key === 'meta') this.keys['control'] = true;
+        if (e.code) this.heldCodes[e.code] = true;
+        this.keys['control'] = Boolean(e.ctrlKey || e.metaKey || key === 'control' || key === 'meta');
+        this.keys['shift'] = Boolean(e.shiftKey || key === 'shift');
+        this.keys['alt'] = Boolean(e.altKey || key === 'alt');
+
         this._updateCursor();
-        if (this.isCapturingTip && this._tipCaptureDrag && key === 'shift') {
+        if (this._isActionKeyHeld('eyedropper_hold', e) && this.lastMousePos && !this.isDrawing && this.brush.type !== TOOLS.LASSO && !this.floatingSelection) {
+            this._scheduleHoverUpdate({
+                clientX: this.lastMousePos.x,
+                clientY: this.lastMousePos.y,
+                target: this.container,
+                pointerType: 'mouse',
+                altKey: e.altKey,
+                ctrlKey: e.ctrlKey,
+                metaKey: e.metaKey,
+                shiftKey: e.shiftKey,
+                buttons: 0
+            });
+        }
+        if (this.isCapturingTip && this._tipCaptureDrag && (key === 'shift' || this._isActionKeyHeld('stroke_axis_lock', e))) {
             this._tipCaptureDrag.shiftKey = true;
             this._updateTipMarqueeReticle();
         }
-        if (this.floatingSelection && (key === 'alt' || key === 'shift') && this.lastMousePos) {
+        if (this.floatingSelection && this.lastMousePos && (
+            key === 'alt' || key === 'shift' ||
+            this._isActionKeyHeld('gizmo_scale_nonuniform', e) ||
+            this._isActionKeyHeld('gizmo_rotate_snap', e)
+        )) {
             updateGizmoHoverUI(
                 this,
                 this.lastMousePos.x,
                 this.lastMousePos.y,
-                Boolean(e.altKey || this.keys['alt']),
+                this._isActionKeyHeld('gizmo_scale_nonuniform', e),
                 this.isDrawing && this._gizmoDrag ? this._gizmoDrag : null
             );
         } else if (!this.floatingSelection && this.lastMousePos && (
-            (this.brush.type === TOOLS.LASSO && (key === 'alt' || key === 'shift' || key === 'control' || key === 'meta')) ||
-            (this.activeSelectionPath && (key === 'control' || key === 'meta')) ||
-            (this.stencilManager?.state?.overlayVisible && (key === 'control' || key === 'meta'))
+            (this.brush.type === TOOLS.LASSO && (key === 'alt' || key === 'shift' || key === 'control' || key === 'meta' || this._isActionKeyHeld('lasso_add_hold', e) || this._isActionKeyHeld('lasso_sub_hold', e) || this._isActionKeyHeld('sel_move_ctrl_drag', e))) ||
+            (this.activeSelectionPath && (key === 'control' || key === 'meta' || this._isActionKeyHeld('sel_move_ctrl_drag', e))) ||
+            (this.stencilManager?.state?.overlayVisible && (key === 'control' || key === 'meta' || this._isActionKeyHeld('sel_move_ctrl_drag', e)))
         )) {
             this._updateBrushCursor();
         }
     });
     window.addEventListener('keyup', (e) => {
+        if (this.app?.keybindsUI?.isOpen || this.app?.keybinds?.isRecordingModal) {
+            return;
+        }
         const active = document.activeElement;
         if (
             active &&
@@ -1823,23 +1888,32 @@ export class Engine {
         }
         const key = e.key.toLowerCase();
         this.keys[key] = false;
+        if (e.code) this.heldCodes[e.code] = false;
+        if (key === 'meta') this.keys['control'] = false;
+        if (!e.ctrlKey && !e.metaKey) this.keys['control'] = false;
+        if (!e.shiftKey) this.keys['shift'] = false;
+        if (!e.altKey) this.keys['alt'] = false;
+
         this._updateCursor();
-        if (this.isCapturingTip && this._tipCaptureDrag && key === 'shift') {
+        if (!this._isActionKeyHeld('eyedropper_hold', e) && this._pickerIndicatorHidden === false && !this.isDrawing) {
+            this._notifyPicker(null);
+        }
+        if (this.isCapturingTip && this._tipCaptureDrag && (key === 'shift' || !this._isActionKeyHeld('stroke_axis_lock', e))) {
             this._tipCaptureDrag.shiftKey = false;
             this._updateTipMarqueeReticle();
         }
-        if (this.floatingSelection && (key === 'alt' || key === 'shift') && this.lastMousePos) {
+        if (this.floatingSelection && this.lastMousePos) {
             updateGizmoHoverUI(
                 this,
                 this.lastMousePos.x,
                 this.lastMousePos.y,
-                Boolean(e.altKey || this.keys['alt']),
+                this._isActionKeyHeld('gizmo_scale_nonuniform', e),
                 this.isDrawing && this._gizmoDrag ? this._gizmoDrag : null
             );
         } else if (!this.floatingSelection && this.lastMousePos && (
-            (this.brush.type === TOOLS.LASSO && (key === 'alt' || key === 'shift' || key === 'control' || key === 'meta')) ||
-            (this.activeSelectionPath && (key === 'control' || key === 'meta')) ||
-            (this.stencilManager?.state?.overlayVisible && (key === 'control' || key === 'meta'))
+            (this.brush.type === TOOLS.LASSO) ||
+            (this.activeSelectionPath) ||
+            (this.stencilManager?.state?.overlayVisible)
         )) {
             this._updateBrushCursor();
         }
@@ -1850,8 +1924,8 @@ export class Engine {
       if (e.target.closest('.ui-panel')) return;
 
       e.preventDefault();
-      if (e.ctrlKey) {
-        // Pan Y with Ctrl+Scroll
+      if (this._matchesWheelAction('view_pan_y_wheel', e)) {
+        // Vertical Pan (default Ctrl+Scroll)
         this.pan.y -= e.deltaY;
         this.saveViewport();
         this.refresh();
@@ -1912,9 +1986,9 @@ export class Engine {
 
   _updateCursor() {
     let nextCursor = 'crosshair';
-    if (this.isPanning || this.keys[' ']) {
+    if (this.isPanning || this._isActionKeyHeld('view_pan_drag')) {
         nextCursor = 'grab';
-    } else if (this.isZooming || this.keys['z']) {
+    } else if (this.isZooming || this._isActionKeyHeld('view_zoom_drag')) {
         nextCursor = 'zoom-in';
     } else if (this.isCapturingTip) {
         nextCursor = 'crosshair';
@@ -3693,7 +3767,7 @@ export class Engine {
         this.lastMousePos = { x: e.clientX, y: e.clientY };
     }
     this._updateBrushCursor(e);
-    if ((e && e.altKey) || this._pickerIndicatorHidden === false) {
+    if (this._isActionKeyHeld('eyedropper_hold', e) || this._pickerIndicatorHidden === false) {
         this._scheduleHoverUpdate(e);
     }
   }
@@ -3956,7 +4030,7 @@ export class Engine {
         this._hideLiquifyCursor();
         this._hideGpuBrushCursor();
         this.stencilManager?.clearHoverUI?.();
-        const isAltDown = Boolean((e && e.altKey) || this.keys['alt']);
+        const isAltDown = this._isActionKeyHeld('gizmo_scale_nonuniform', e);
         updateGizmoHoverUI(
             this,
             mouseX,
@@ -3970,7 +4044,7 @@ export class Engine {
     }
 
     // Stencil outward yellow-outline move, outside-box rotate, or Ctrl+Drag move cursor
-    const isCtrlStencil = Boolean((e && (e.ctrlKey || e.metaKey)) || this.keys['control'] || this.keys['meta']);
+    const isCtrlStencil = this._isActionKeyHeld('sel_move_ctrl_drag', e);
     const activeStencilDrag = (this._stencilGizmoDrag && this.stencilManager?._drag)
         ? { zone: this.stencilManager._drag.mode, cursor: this.stencilManager._hoverCursor }
         : null;
@@ -4033,7 +4107,7 @@ export class Engine {
     const tsActive = Boolean(tipScript && tipScript.isActive());
     const rawS = (this.brush.size || 1) * (this.zoom || 1) * (tsActive ? tipScript.runtime.scaleMult : 1.0);
     const s = (Number.isFinite(rawS) && rawS > 0) ? rawS : 1;
-    const isLassoCtrlMove = Boolean(!this.isExportMode && !this.floatingSelection && this.activeSelectionPath && (this.keys['control'] || this.keys['meta'] || (e && (e.ctrlKey || e.metaKey))));
+    const isLassoCtrlMove = Boolean(!this.isExportMode && !this.floatingSelection && this.activeSelectionPath && this._isActionKeyHeld('sel_move_ctrl_drag', e));
     const baseAngleOffset = (this.brush.type === TOOLS.AIR && this.brush.tip && !airSettings.followStroke)
         ? ((airSettings.tipAngle || 0) * Math.PI / 180)
         : (((this.brush.type === TOOLS.DRY || (this.brush.type === TOOLS.SUMI && drySettings.enabled)) && !drySettings.followStroke)
@@ -4209,7 +4283,7 @@ export class Engine {
         border = '2px solid #000';
         br = '0';
         overlayMode = 'export';
-    } else if (!this.floatingSelection && this.activeSelectionPath && (this.keys['control'] || this.keys['meta'] || (e && (e.ctrlKey || e.metaKey)))) {
+    } else if (!this.floatingSelection && this.activeSelectionPath && this._isActionKeyHeld('sel_move_ctrl_drag', e)) {
         w = 14;
         h = 14;
         br = '50%';
@@ -4273,9 +4347,9 @@ export class Engine {
         br = '2px';
         overlayMode = 'ref';
     } else if (this.brush.type === TOOLS.LASSO) {
-        const isCtrlMove = Boolean((this.keys['control'] || this.keys['meta'] || (e && (e.ctrlKey || e.metaKey))) && this.activeSelectionPath);
-        const isAdd = Boolean(this.keys['shift'] || (e && e.shiftKey));
-        const isSub = Boolean(this.keys['alt'] || (e && e.altKey));
+        const isCtrlMove = Boolean(this._isActionKeyHeld('sel_move_ctrl_drag', e) && this.activeSelectionPath);
+        const isAdd = this._isActionKeyHeld('lasso_add_hold', e);
+        const isSub = this._isActionKeyHeld('lasso_sub_hold', e);
         w = 12;
         h = 12;
         br = '50%';
@@ -4925,7 +4999,7 @@ export class Engine {
   }
 
   _handlePickerMove(e) {
-    if (e.altKey && !this.isDrawing && this.brush.type !== TOOLS.LASSO && !this.floatingSelection) {
+    if (this._isActionKeyHeld('eyedropper_hold', e) && !this.isDrawing && this.brush.type !== TOOLS.LASSO && !this.floatingSelection) {
       const color = this.pickColor(e.clientX, e.clientY);
       this._notifyPicker(e.clientX, e.clientY, color, false);
     } else {

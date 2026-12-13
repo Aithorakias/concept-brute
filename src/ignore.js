@@ -79,6 +79,14 @@ export function setupIgnoreSystem(engine) {
             return;
         }
 
+        // Dynamic user-added Ignore List entries & auto-protected custom keybinds
+        const kb = engine?.app?.keybinds;
+        if (kb && typeof kb.shouldIgnoreBrowserKeydown === 'function' && kb.shouldIgnoreBrowserKeydown(e)) {
+            e.preventDefault();
+            clearRogueSelection();
+            return;
+        }
+
         // Block bare Shift to avoid browser sticky/caret/focus/highlighter triggers
         if (key === 'Shift') {
             e.preventDefault();

@@ -1372,7 +1372,10 @@ export class StencilManager {
     } else if (drag.mode === 'rotate') {
       const ang = Math.atan2(pos.wy - this.state.y, pos.wx - this.state.x);
       let nextRot = drag.startRot + (ang - drag.startAngle);
-      if (e.shiftKey || this.engine?.keys?.['shift']) {
+      const snapHeld = this.engine?._isActionKeyHeld
+        ? this.engine._isActionKeyHeld('gizmo_rotate_snap', e)
+        : Boolean(e.shiftKey || this.engine?.keys?.['shift']);
+      if (snapHeld) {
         const step = Math.PI / 12;
         nextRot = Math.round(nextRot / step) * step;
       }

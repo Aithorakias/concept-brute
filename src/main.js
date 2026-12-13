@@ -45,6 +45,8 @@ import { CameraEditorController } from './cameraEditorUi.js';
 import { LazyMouseUi } from './lazyMouseUi.js';
 import { TipScriptEngine } from './tipScriptEngine.js';
 import { TipBranchesController } from './tipBranchesUi.js';
+import { KeybindsManager } from './keybinds.js';
+import { KeybindsModalController } from './keybindsUi.js';
 
 const FLUID_SUBTOOLS = ['fluid', 'oil', 'spatula', 'blender', 'scraper'];
 const DRY_SUBTOOLS = ['charcoal', 'graphite', 'wax', 'smudge', 'eraser'];
@@ -58,6 +60,8 @@ class App {
     this.engine.app = this;
     this.perfMonitor = new PerfMonitor(this);
     this.engine.perfMonitor = this.perfMonitor;
+    this.keybinds = new KeybindsManager();
+    this.keybindsUI = new KeybindsModalController(this, this.keybinds);
     setupIgnoreSystem(this.engine);
     this.engine.onColorPicked = (color) => {
         this.setColor(color);
@@ -2577,6 +2581,7 @@ class App {
     initSumiPaint(this);
     initSelectionPanel(this);
     this.stencilManager?.initPanelBindings?.();
+    this.keybindsUI?.init();
     this.syncCanvasMixMode();
   }
 
@@ -2608,7 +2613,7 @@ class App {
       e.preventDefault();
       e.stopPropagation();
       
-      if (el.id === 'modal-ref-editor' || el.id === 'modal-surface-creator' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-layer-branches' || el.id === 'modal-tip-branches' || el.id === 'modal-camera-editor' || el.id === 'modal-new-project' || el.id === 'modal-project-details' || el.id === 'modal-export') {
+      if (el.id === 'modal-ref-editor' || el.id === 'modal-surface-creator' || el.id === 'modal-color-studio' || el.id === 'modal-layer-color' || el.id === 'modal-layer-branches' || el.id === 'modal-tip-branches' || el.id === 'modal-camera-editor' || el.id === 'modal-keybinds' || el.id === 'modal-new-project' || el.id === 'modal-project-details' || el.id === 'modal-export') {
         const rect = el.getBoundingClientRect();
         el.style.transform = 'none';
         el.style.left = rect.left + 'px';
@@ -2651,7 +2656,7 @@ class App {
         }
       } catch (_) {}
       
-      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-surface-creator' && el.id !== 'modal-color-studio' && el.id !== 'modal-layer-branches' && el.id !== 'modal-tip-branches' && el.id !== 'modal-camera-editor' && el.id !== 'modal-new-project' && el.id !== 'modal-project-details' && el.id !== 'modal-export') {
+      if (el.id !== 'modal-ref-editor' && el.id !== 'modal-surface-creator' && el.id !== 'modal-color-studio' && el.id !== 'modal-layer-branches' && el.id !== 'modal-tip-branches' && el.id !== 'modal-camera-editor' && el.id !== 'modal-keybinds' && el.id !== 'modal-new-project' && el.id !== 'modal-project-details' && el.id !== 'modal-export') {
         self.windowPositions[el.id] = {
             top: el.offsetTop,
             left: el.offsetLeft
@@ -3430,7 +3435,7 @@ class App {
 
   _restoreWindowPositions() {
       Object.keys(this.windowPositions).forEach(id => {
-          if (id === 'modal-ref-editor' || id === 'modal-surface-creator' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-layer-branches' || id === 'modal-tip-branches' || id === 'modal-camera-editor' || id === 'modal-new-project' || id === 'modal-project-details' || id === 'modal-export') return;
+          if (id === 'modal-ref-editor' || id === 'modal-surface-creator' || id === 'modal-color-studio' || id === 'modal-layer-color' || id === 'modal-layer-branches' || id === 'modal-tip-branches' || id === 'modal-camera-editor' || id === 'modal-keybinds' || id === 'modal-new-project' || id === 'modal-project-details' || id === 'modal-export') return;
           const el = document.getElementById(id);
           if (!el) return;
 
@@ -3581,6 +3586,9 @@ class App {
 
   _setupHotkeys() {
     window.addEventListener('keydown', (e) => {
+      if (this.keybindsUI && this.keybindsUI.isOpen) {
+        return;
+      }
       if (this.layerColorController && this.layerColorController.isOpen) {
         if (e.key === 'Escape') {
           e.preventDefault();
@@ -3651,12 +3659,12 @@ class App {
         }
         return;
       }
-      
+
       if (
-          document.activeElement && 
-          (document.activeElement.tagName === 'INPUT' || 
-           document.activeElement.tagName === 'TEXTAREA' || 
-           document.activeElement.tagName === 'SELECT' || 
+          document.activeElement &&
+          (document.activeElement.tagName === 'INPUT' ||
+           document.activeElement.tagName === 'TEXTAREA' ||
+           document.activeElement.tagName === 'SELECT' ||
            document.activeElement.isContentEditable)
       ) {
           if (document.activeElement.closest('.hidden') || document.activeElement.offsetParent === null) {
@@ -3670,279 +3678,283 @@ class App {
       if (document.activeElement && (document.activeElement.tagName === 'BUTTON' || document.activeElement.closest('.brutal-btn, .mini-btn, .tool-btn'))) {
           document.activeElement.blur();
       }
-      if (e.repeat && ['z', 'y'].includes(e.key.toLowerCase())) return;
-      
-      if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        const isDryRemembered = (this.activeTool === TOOLS.DRY)
-          || (this.activeTool !== TOOLS.SUMI && this._lastInkOrDryTool === TOOLS.DRY);
-        if (isDryRemembered) {
-          const drySubKeyMap = {
-            Digit1: 'charcoal',
-            Digit2: 'graphite',
-            Digit3: 'wax',
-            Digit4: 'smudge',
-            Digit5: 'eraser'
-          };
-          const drySubKey = drySubKeyMap[e.code];
-          if (drySubKey) {
-            e.preventDefault();
-            this.setDrySubtool(drySubKey);
-            return;
-          }
-        }
-        const sumiSubMap = { Digit1: 'draw', Digit2: 'water', Digit3: 'blow', Digit4: 'dry', Digit5: 'eraser' };
-        const sumiSubMode = sumiSubMap[e.code];
-        if (sumiSubMode) {
+
+      const kb = this.keybinds;
+      if (!kb) return;
+      const hit = (id) => kb.matchesPress(id, e);
+
+      // 1. Subtool & Tip Texture shortcuts
+      const inkDryPairs = [
+        ['subtool_inkdry_1', 'charcoal', 'draw'],
+        ['subtool_inkdry_2', 'graphite', 'water'],
+        ['subtool_inkdry_3', 'wax', 'blow'],
+        ['subtool_inkdry_4', 'smudge', 'dry'],
+        ['subtool_inkdry_5', 'eraser', 'eraser']
+      ];
+      for (let i = 0; i < inkDryPairs.length; i++) {
+        const [actionId, dryMode, sumiMode] = inkDryPairs[i];
+        if (hit(actionId)) {
           e.preventDefault();
-          this.setSumiMode(sumiSubMode);
-          return;
-        }
-        if (e.code === 'KeyS') {
-          if (e.repeat) return;
-          e.preventDefault();
-          stopSumiSimulation(this.engine);
-          this._status('SUMI SIMULATION STOPPED (FULL DRY)');
-          return;
-        }
-        if (e.code === 'KeyD') {
-          if (e.repeat) return;
-          e.preventDefault();
-          this.toggleSumiDryMode();
+          const isDryRemembered = (this.activeTool === TOOLS.DRY)
+            || (this.activeTool !== TOOLS.SUMI && this._lastInkOrDryTool === TOOLS.DRY);
+          if (isDryRemembered) this.setDrySubtool(dryMode);
+          else this.setSumiMode(sumiMode);
           return;
         }
       }
 
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
-        const fluidSubMap = { Digit1: 'fluid', Digit2: 'oil', Digit3: 'spatula', Digit4: 'blender', Digit5: 'scraper' };
-        const fluidSubMode = fluidSubMap[e.code];
-        if (fluidSubMode) {
+      if (hit('subtool_sumi_stop_sim')) {
+        if (e.repeat) return;
+        e.preventDefault();
+        stopSumiSimulation(this.engine);
+        this._status('SUMI SIMULATION STOPPED (FULL DRY)');
+        return;
+      }
+
+      if (hit('subtool_sumi_dry_toggle')) {
+        if (e.repeat) return;
+        e.preventDefault();
+        this.toggleSumiDryMode();
+        return;
+      }
+
+      const fluidPairs = [
+        ['subtool_fluid_1', 'fluid'],
+        ['subtool_fluid_2', 'oil'],
+        ['subtool_fluid_3', 'spatula'],
+        ['subtool_fluid_4', 'blender'],
+        ['subtool_fluid_5', 'scraper']
+      ];
+      for (let i = 0; i < fluidPairs.length; i++) {
+        if (hit(fluidPairs[i][0])) {
           e.preventDefault();
-          this.setFluidMode(fluidSubMode);
+          this.setFluidMode(fluidPairs[i][1]);
           return;
         }
       }
 
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-        const tipIdxMap = {
-          Digit1: 0, Digit2: 1, Digit3: 2, Digit4: 3, Digit5: 4, Digit6: 5,
-          Numpad1: 0, Numpad2: 1, Numpad3: 2, Numpad4: 3, Numpad5: 4, Numpad6: 5
-        };
-        const tipIdx = tipIdxMap[e.code];
-        if (tipIdx !== undefined && this.tipManager) {
+      for (let tipIdx = 0; tipIdx < 6; tipIdx++) {
+        if (hit(`tip_slot_${tipIdx + 1}`)) {
           e.preventDefault();
-          if (this.tipManager.selectMainTip(tipIdx)) {
+          if (this.tipManager?.selectMainTip?.(tipIdx)) {
             this._status(`BRUSH TIP ${tipIdx + 1}`);
           }
           return;
         }
       }
 
-      const key = e.key.toLowerCase();
-      const hasCtrl = e.ctrlKey || e.metaKey;
-      const noMod = !hasCtrl && !e.altKey;
-      switch (key) {
-        case '1': if (noMod) this.setTool(TOOLS.BRUSH); break;
-        case '2': if (noMod) this.setTool(TOOLS.WIREFRAME); break;
-        case '3': if (noMod) this.setTool(TOOLS.LASSO); break;
-        case '4': if (noMod) this.setTool(TOOLS.SMUDGE); break;
-        case '5': if (noMod) this.setTool(TOOLS.ERASER); break;
-        case '6':
-        case 'g':
-          if (noMod) this.setTool(TOOLS.LIQUIFY);
-          break;
-        case '7':
-        case 'f':
-          if (noMod) this.setTool(TOOLS.FLUID);
-          break;
-        case '8':
-        case 'a':
-          if (noMod) this.setTool(TOOLS.AIR);
-          break;
-        case '9':
-        case 'q':
-          if (noMod && !e.shiftKey) {
-            this.selectSumiOrDryTool(false);
+      // 2. Undo / Redo (with repeat guard & Tip Editor hover priority)
+      if (hit('edit_undo')) {
+        if (e.repeat) return;
+        e.preventDefault();
+        if (this.tipManager?.isPanelHovered?.()) {
+          if (!this.tipManager.isDrawingEditor?.() && this.tipManager.undoEditor()) {
+            this._status('TIP UNDO');
           }
-          break;
-        case '0':
-          if (noMod && !e.shiftKey) {
-            this.selectSumiOrDryTool(true);
+          return;
+        }
+        if (this.engine.isDrawing || this.engine.lazyMouse?.isDragging || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
+          return;
+        }
+        this.engine.undo();
+        return;
+      }
+
+      if (hit('edit_redo')) {
+        if (e.repeat) return;
+        e.preventDefault();
+        if (this.tipManager?.isPanelHovered?.()) {
+          if (!this.tipManager.isDrawingEditor?.() && this.tipManager.redoEditor()) {
+            this._status('TIP REDO');
           }
-          break;
-        case 'i':
-          if (noMod) {
-            if (this.engine.activeLayer === 0) {
-                this.setLayer(this.lastPaintLayer || 2);
-            } else {
-                this.lastPaintLayer = this.engine.activeLayer;
-                this.setLayer(0);
-            }
-          }
-          break;
-        case 'b': 
-          if (noMod) {
-            if (this.engine.floatingSelection) {
-                this.engine.toggleFloatingSelectionMirrorX();
-            } else if (this.activeTool === TOOLS.REF_MOVE && this.engine.selectedRefIndex !== -1) {
-                const ref = this.engine.referenceImages[this.engine.selectedRefIndex];
-                ref.mirrorX = !ref.mirrorX;
-                this.engine.refresh();
-                this._triggerAutoSave();
-            } else {
-                this.engine.toggleMirror(); 
-            }
-          }
-          break;
-        case 'd': 
-          if (hasCtrl) {
-            if (this.engine.floatingSelection) {
-                this.engine._applySelection();
-            } else if (this.engine.activeSelectionPath) {
-                const prevPath = cloneSelectionPath(this.engine.activeSelectionPath);
-                this.engine._pushHistory({ type: 'selection', path: prevPath });
-                this.engine.clearSelection();
-            }
-            e.preventDefault();
-          } else if (noMod) {
-            this._adjOpacity(5); 
-          }
-          break;
-        case 'delete':
-        case 'backspace':
-          if (this.engine.activeSelectionPath) {
-            this.engine.deleteSelection();
-            e.preventDefault();
-          } else if (this.activeTool === TOOLS.REF_MOVE && this.engine.selectedRefIndex !== -1) {
-            this.engine.removeReferenceImage(this.engine.selectedRefIndex);
-            this._updateRefImageList();
-            e.preventDefault();
-          }
-          break;
-        case 't':
-          if (e.shiftKey && !hasCtrl && !e.altKey) {
-            e.preventDefault();
-            this.toggleSelectionStencilPanel();
-          } else if (noMod) {
-            this.engine.startTransform();
-          }
-          break;
-        case 'l':
-          if (noMod) this.setTool(TOOLS.LASSO);
-          break;
-        case 'c':
-          if (hasCtrl) {
-            if (this.engine.activeSelectionPath || this.engine.floatingSelection) {
-              this._lastInternalCopyAt = Date.now();
-              this.engine.copy();
-            }
-            // Do not preventDefault so browser 'copy' event overwrites OS clipboard with marker
-          }
-          break;
-        case 'v':
-          if (hasCtrl) {
-            // Do not preventDefault here so window 'paste' fires with OS clipboardData (PrtScn / images)
-          } else if (noMod && !e.shiftKey) {
-            this.selectSumiOrDryTool(true);
-          }
-          break;
-        case 's':
-          if (hasCtrl) {
-            e.preventDefault();
-            if (e.shiftKey) {
-              // Save into a file (export trigger)
-              if (this.engine.isStatic) {
-                  this._status('SAVING CODES TO INDEXED-DB...');
-                  saveProject(this).then(() => {
-                      const rect = {
-                          x: -this.engine.staticWidth / 2,
-                          y: -this.engine.staticHeight / 2,
-                          w: this.engine.staticWidth,
-                          h: this.engine.staticHeight
-                      };
-                      this._showExportModal(rect);
-                      this._status('PROJECT SAVED - EXPORT READY');
-                  });
-              } else {
-                  this._startExportMode();
-              }
-            } else {
-              // Force save now to database
-              this.save();
-            }
-          } else if (noMod) {
-            this._adjOpacity(-5);
-          }
-          break;
-        case 'x':
-          if (hasCtrl) {
-            this.engine.cut();
-            e.preventDefault();
-          } else if (noMod) {
-            this.setTool(TOOLS.ERASER); 
-          }
-          break;
-        case 'z': 
-          if (hasCtrl) {
-              e.preventDefault();
-              if (this.tipManager?.isPanelHovered?.()) {
-                  if (this.tipManager.isDrawingEditor?.()) break;
-                  const changed = e.shiftKey ? this.tipManager.redoEditor() : this.tipManager.undoEditor();
-                  if (changed) this._status(e.shiftKey ? 'TIP REDO' : 'TIP UNDO');
-                  break;
-              }
-              if (this.engine.isDrawing || this.engine.lazyMouse?.isDragging || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
-                  break;
-              }
-              if (e.shiftKey) this.engine.redo();
-              else this.engine.undo();
-          }
-          break;
-        case 'enter':
-          if (this.engine.floatingSelection) {
-              this.engine._applySelection();
-              e.preventDefault();
-          }
-          break;
-        case 'escape':
-          if (this.stencilManager?.pickingColor) {
-              this.stencilManager.togglePickColorMode(false);
-          }
-          if (this.engine.isExportMode) {
-              this._endExportMode();
-              this._status('EXPORT CANCELLED');
-          }
-          if (this.engine.activeSelectionPath || this.engine.floatingSelection) {
-              const prevPath = cloneSelectionPath(this.engine.activeSelectionPath);
-              this.engine._pushHistory({ type: 'selection', path: prevPath });
-              this.engine.clearSelection();
-          }
-          this.settingsPanel.classList.add('hidden');
-          document.getElementById('modal-new-project').classList.add('hidden');
-          document.getElementById('modal-export').classList.add('hidden');
-          closeProjectDetails();
-          closeProjectContextMenu();
-          this.isCapturingTip = false;
-          this.engine.cancelTipCapture?.();
-          document.getElementById('btn-tip-capture')?.classList.remove('active-btn');
-          break;
-        case 'y':
-          if (hasCtrl) {
-              e.preventDefault();
-              if (this.tipManager?.isPanelHovered?.()) {
-                  if (this.tipManager.isDrawingEditor?.()) break;
-                  if (this.tipManager.redoEditor()) this._status('TIP REDO');
-                  break;
-              }
-              if (this.engine.isDrawing || this.engine.lazyMouse?.isDragging || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
-                  break;
-              }
-              this.engine.redo();
-          }
-          break;
-        case 'w': if (noMod) this._adjSize(-8, e.repeat); break; 
-        case 'e': if (noMod) this._adjSize(8, e.repeat); break;  
-        case '[': if (noMod) this._adjSize(-5, e.repeat); break;
-        case ']': if (noMod) this._adjSize(5, e.repeat); break;
+          return;
+        }
+        if (this.engine.isDrawing || this.engine.lazyMouse?.isDragging || this.engine._isMovingSelection || this.engine._gizmoDrag || this.engine._stencilGizmoDrag || this.engine.isDraggingPin) {
+          return;
+        }
+        this.engine.redo();
+        return;
+      }
+
+      // 3. Clipboard & File Actions
+      if (hit('file_export')) {
+        e.preventDefault();
+        if (this.engine.isStatic) {
+          this._status('SAVING CODES TO INDEXED-DB...');
+          saveProject(this).then(() => {
+            const rect = {
+              x: -this.engine.staticWidth / 2,
+              y: -this.engine.staticHeight / 2,
+              w: this.engine.staticWidth,
+              h: this.engine.staticHeight
+            };
+            this._showExportModal(rect);
+            this._status('PROJECT SAVED - EXPORT READY');
+          });
+        } else {
+          this._startExportMode();
+        }
+        return;
+      }
+
+      if (hit('file_save')) {
+        e.preventDefault();
+        this.save();
+        return;
+      }
+
+      if (hit('edit_copy')) {
+        if (this.engine.activeSelectionPath || this.engine.floatingSelection) {
+          this._lastInternalCopyAt = Date.now();
+          this.engine.copy();
+        }
+        const isNativeCtrlC = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c';
+        if (!isNativeCtrlC) e.preventDefault();
+        return;
+      }
+
+      if (hit('edit_cut')) {
+        this.engine.cut();
+        e.preventDefault();
+        return;
+      }
+
+      if (hit('edit_paste')) {
+        const isNativeCtrlV = (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v';
+        if (!isNativeCtrlV) {
+          e.preventDefault();
+          this.engine.paste();
+        }
+        // Native Ctrl+V falls through so browser 'paste' event receives OS clipboard images
+        return;
+      }
+
+      // 4. Selection, Transform & Stencil
+      if (hit('sel_stencil_panel')) {
+        e.preventDefault();
+        this.toggleSelectionStencilPanel();
+        return;
+      }
+
+      if (hit('sel_deselect_apply')) {
+        if (this.engine.floatingSelection) {
+          this.engine._applySelection();
+        } else if (this.engine.activeSelectionPath) {
+          const prevPath = cloneSelectionPath(this.engine.activeSelectionPath);
+          this.engine._pushHistory({ type: 'selection', path: prevPath });
+          this.engine.clearSelection();
+        }
+        e.preventDefault();
+        return;
+      }
+
+      if (hit('sel_delete')) {
+        if (this.engine.activeSelectionPath) {
+          this.engine.deleteSelection();
+          e.preventDefault();
+          return;
+        } else if (this.activeTool === TOOLS.REF_MOVE && this.engine.selectedRefIndex !== -1) {
+          this.engine.removeReferenceImage(this.engine.selectedRefIndex);
+          this._updateRefImageList();
+          e.preventDefault();
+          return;
+        }
+      }
+
+      if (hit('sel_apply_enter')) {
+        if (this.engine.floatingSelection) {
+          this.engine._applySelection();
+          e.preventDefault();
+          return;
+        }
+      }
+
+      if (hit('sel_start_transform')) {
+        if (this.engine.activeSelectionPath && !this.engine.floatingSelection) {
+          this.engine.startTransform();
+        }
+        return;
+      }
+
+      if (hit('cancel_close')) {
+        if (this.stencilManager?.pickingColor) {
+          this.stencilManager.togglePickColorMode(false);
+        }
+        if (this.engine.isExportMode) {
+          this._endExportMode();
+          this._status('EXPORT CANCELLED');
+        }
+        if (this.engine.activeSelectionPath || this.engine.floatingSelection) {
+          const prevPath = cloneSelectionPath(this.engine.activeSelectionPath);
+          this.engine._pushHistory({ type: 'selection', path: prevPath });
+          this.engine.clearSelection();
+        }
+        this.settingsPanel.classList.add('hidden');
+        document.getElementById('modal-new-project').classList.add('hidden');
+        document.getElementById('modal-export').classList.add('hidden');
+        closeProjectDetails();
+        closeProjectContextMenu();
+        this.isCapturingTip = false;
+        this.engine.cancelTipCapture?.();
+        document.getElementById('btn-tip-capture')?.classList.remove('active-btn');
+        return;
+      }
+
+      // 5. View & Layer Toggles
+      if (hit('toggle_ref_layer')) {
+        if (this.engine.activeLayer === 0) {
+          this.setLayer(this.lastPaintLayer || 2);
+        } else {
+          this.lastPaintLayer = this.engine.activeLayer;
+          this.setLayer(0);
+        }
+        return;
+      }
+
+      if (hit('view_mirror')) {
+        if (this.engine.floatingSelection) {
+          this.engine.toggleFloatingSelectionMirrorX();
+        } else if (this.activeTool === TOOLS.REF_MOVE && this.engine.selectedRefIndex !== -1) {
+          const ref = this.engine.referenceImages[this.engine.selectedRefIndex];
+          ref.mirrorX = !ref.mirrorX;
+          this.engine.refresh();
+          this._triggerAutoSave();
+        } else {
+          this.engine.toggleMirror();
+        }
+        return;
+      }
+
+      // 6. Main Tools
+      if (hit('tool_brush')) { this.setTool(TOOLS.BRUSH); return; }
+      if (hit('tool_wireframe')) { this.setTool(TOOLS.WIREFRAME); return; }
+      if (hit('tool_lasso')) { this.setTool(TOOLS.LASSO); return; }
+      if (hit('tool_smudge')) { this.setTool(TOOLS.SMUDGE); return; }
+      if (hit('tool_eraser')) { this.setTool(TOOLS.ERASER); return; }
+      if (hit('tool_liquify')) { this.setTool(TOOLS.LIQUIFY); return; }
+      if (hit('tool_fluid')) { this.setTool(TOOLS.FLUID); return; }
+      if (hit('tool_air')) { this.setTool(TOOLS.AIR); return; }
+      if (hit('tool_sumi')) { this.selectSumiOrDryTool(false); return; }
+      if (hit('tool_dry')) { this.selectSumiOrDryTool(true); return; }
+
+      // 7. Brush Size & Opacity
+      if (hit('brush_size_down')) {
+        const delta = e.key === '[' ? -5 : -8;
+        this._adjSize(delta, e.repeat);
+        return;
+      }
+      if (hit('brush_size_up')) {
+        const delta = e.key === ']' ? 5 : 8;
+        this._adjSize(delta, e.repeat);
+        return;
+      }
+      if (hit('brush_opacity_down')) {
+        this._adjOpacity(-5);
+        return;
+      }
+      if (hit('brush_opacity_up')) {
+        this._adjOpacity(5);
+        return;
       }
     });
   }

@@ -31,6 +31,7 @@ export function setupUI(app) {
 
     // Ensure buttons, sliders, checkboxes, and scrollable menus don't steal spacebar/hotkeys
     window.addEventListener('keydown', (e) => {
+        if (app.keybindsUI?.isOpen) return;
         const active = document.activeElement;
         const isTextEntry = active && (
             active.tagName === 'TEXTAREA' ||
@@ -163,6 +164,7 @@ export function setupUI(app) {
             document.getElementById(paneId).classList.add('active');
             
             if (tab.dataset.tab === 'data') app._updateStorageStat();
+            if (tab.dataset.tab === 'info') app.keybindsUI?.renderSummaryTab?.();
             if (tab.dataset.tab === 'projects') {
                 if (!app._isSwitchingProject && !app._queuedSwitchId && !app._slotReadyTimer && app._projectSlotStates?.size > 0) {
                     app._projectSlotStates.clear();

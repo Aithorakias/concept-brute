@@ -805,8 +805,107 @@ void main() {
 }
 `;
 
-// Unified Viscoplastic Oil Furrowing / Lateral Displacement / Spatula Bevel / Scraper Shader
-const OIL_DEPOSIT_FS = `#version 300 es
+// 1x2 Global Knife Reservoir Reduction Shader (runs once per Spatula step instead of per canvas pixel)
+const KNIFE_REDUCE_FS = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_reservoir;
+uniform int u_clumpCount;
+uniform int u_physicalMix;
+
+${GLSL_RYB_MIX}
+
+out vec4 outVal;
+
+void main() {
+  vec4 globalRgbWAccum = vec4(0.0);
+  vec3 globalRgbRAccum = vec3(0.0);
+  float globalAlphaAccum = 0.0;
+  float globalColW = 0.0;
+  float globalVolSum = 0.0;
+  float globalZSum = 0.0;
+  float globalExSum = 0.0;
+  float globalCnt = 0.0;
+
+  for (int i = 0; i < ${MAX_CLUMPS}; i++) {
+    if (i >= u_clumpCount) break;
+    vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
+    vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
+    float slotVol = clamp(slotRes.a, 0.0, 1.0);
+    float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
+    bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
+    float effSlotVol = slotValid ? slotVol : 0.0;
+    globalVolSum += effSlotVol;
+    globalZSum += slotValid ? max(0.0, slotZ.r) : 0.0;
+    globalExSum += slotValid ? clamp(slotZ.g, 0.0, 1.0) : 0.0;
+    globalCnt += 1.0;
+
+    if (slotValid) {
+      if (u_physicalMix == 1) {
+        vec4 latW = texelFetch(u_reservoir, ivec2(i, 2), 0);
+        vec3 latR = texelFetch(u_reservoir, ivec2(i, 3), 0).rgb;
+        globalRgbWAccum += latW * effSlotVol;
+        globalRgbRAccum += latR * effSlotVol;
+      } else {
+        globalRgbRAccum += slotRes.rgb * effSlotVol;
+      }
+      globalAlphaAccum += slotAlpha * effSlotVol;
+      globalColW += effSlotVol;
+    }
+  }
+
+  if (gl_FragCoord.y < 1.0) {
+    float globalMass = globalCnt > 0.5 ? clamp(globalVolSum / globalCnt, 0.0, 1.0) : 0.0;
+    float bladeZCarry = globalCnt > 0.5 ? max(0.0, globalZSum / globalCnt) : 0.0;
+    float sqCutExcess = globalCnt > 0.5 ? clamp(globalExSum / globalCnt, 0.0, 1.0) : 0.0;
+    outVal = vec4(globalMass, bladeZCarry, sqCutExcess, globalColW);
+  } else {
+    if (globalColW > 0.0001) {
+      float invGcw = 1.0 / globalColW;
+      vec3 globalCol = (u_physicalMix == 1)
+        ? mixboxFromAccum(globalRgbWAccum, globalRgbRAccum, invGcw)
+        : clamp(globalRgbRAccum * invGcw, 0.0, 1.0);
+      float globalAlpha = clamp(globalAlphaAccum * invGcw, 0.0, 1.0);
+      outVal = vec4(globalCol, globalAlpha);
+    } else {
+      outVal = vec4(0.0);
+    }
+  }
+}
+`;
+
+const OIL_DEPOSIT_HELPERS_COMMON = `
+vec4 querySurfaceMap(vec2 wp) {
+  if (u_useBakedSurf == 1) {
+    return texelFetch(u_workSurf, ivec2(gl_FragCoord.xy), 0);
+  }
+  return sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
+}
+
+float selMaskAlpha(vec2 wp) {
+  if (u_hasSelMask == 0) return 1.0;
+  vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
+  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
+  return texture(u_selMask, mUv).a;
+}
+
+bool inSelWorld(vec2 wp) {
+  return selMaskAlpha(wp) >= 0.004;
+}
+`;
+
+const OIL_DEPOSIT_NOISE_HELPERS = `
+float sampleNoiseLut(vec2 p, int ch) {
+  vec2 cell = mod(floor(p), 256.0);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  vec4 n = texture(u_noiseLut, (cell + f + 0.5) / 256.0);
+  return (ch == 0) ? n.r : ((ch == 1) ? n.g : n.b);
+}
+`;
+
+// Mode 0: Dedicated Impasto Oil Brush Furrowing & Bristle-Clump Deposition Shader
+const OIL_DEPOSIT_BRUSH_FS = `#version 300 es
 precision highp float;
 precision highp sampler2DArray;
 in vec2 v_uv;
@@ -824,7 +923,6 @@ uniform sampler2D u_noiseLut;
 uniform vec2 u_simOrigin;
 uniform vec2 u_texel;
 uniform vec4 u_uvClamp;
-uniform vec4 u_tipUvBounds;
 uniform vec2 u_from;
 uniform vec2 u_to;
 uniform vec2 u_dir;
@@ -836,9 +934,10 @@ uniform float u_coarseReachR;
 uniform float u_rotCos;
 uniform float u_rotSin;
 
-uniform int u_mode;
 uniform int u_clumpCount;
 uniform float u_clumpSizeScale;
+uniform vec4 u_clumpBounds;
+uniform float u_maxClumpR;
 uniform float u_impasto;
 uniform float u_viscosity;
 uniform float u_pickupRatio;
@@ -872,33 +971,8 @@ uniform int u_nSteps;
 
 ${GLSL_RYB_MIX}
 ${GLSL_SURFACE_BIOME_SAMPLER}
-
-vec4 querySurfaceMap(vec2 wp) {
-  if (u_useBakedSurf == 1) {
-    return texelFetch(u_workSurf, ivec2(gl_FragCoord.xy), 0);
-  }
-  return sampleSurfaceMapBiome(u_surfaceMap, wp, u_surfaceInvScale, u_surfaceBiomeMix, u_surfaceAllowRotate, u_surfaceScaleSpread, u_surfacePatchMix);
-}
-
-
-float selMaskAlpha(vec2 wp) {
-  if (u_hasSelMask == 0) return 1.0;
-  vec2 mUv = (wp - u_selMaskRect.xy) / u_selMaskRect.zw;
-  if (mUv.x < 0.0 || mUv.x > 1.0 || mUv.y < 0.0 || mUv.y > 1.0) return 0.0;
-  return texture(u_selMask, mUv).a;
-}
-
-bool inSelWorld(vec2 wp) {
-  return selMaskAlpha(wp) >= 0.004;
-}
-
-float sampleNoiseLut(vec2 p, int ch) {
-  vec2 cell = mod(floor(p), 256.0);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  vec4 n = texture(u_noiseLut, (cell + f + 0.5) / 256.0);
-  return (ch == 0) ? n.r : ((ch == 1) ? n.g : n.b);
-}
+${OIL_DEPOSIT_HELPERS_COMMON}
+${OIL_DEPOSIT_NOISE_HELPERS}
 
 vec3 u_tubeColorFallback() {
   return texelFetch(u_reservoir, ivec2(0, 0), 0).rgb;
@@ -942,19 +1016,19 @@ void main() {
   sDir = sdLen > 0.0001 ? (sDir / sdLen) : u_dir;
   vec2 sPerp = vec2(-sDir.y, sDir.x);
 
-  // Sample swept u_tip silhouette along u_from -> u_to for ALL modes so oil brushes
-  // produce cohesive creamy slabs with crisp perimeter lips and zero ///// banding.
   float visc = clamp(u_viscosity, 0.0, 1.0);
   float waterFluid = 1.0 - smoothstep(0.0, 0.70, visc);
   float honeyCohes = smoothstep(0.70, 1.0, visc);
   float viscPushScale = clamp(0.42 - 0.34 * visc - 0.06 * visc * visc, 0.02, 0.42);
-  float spreadScale = (u_mode == 0) ? (1.0 + pow(u_pressure, 1.15) * u_pressureCrush * viscPushScale) : 1.0;
+  float spreadScale = 1.0 + pow(u_pressure, 1.15) * u_pressureCrush * viscPushScale;
   float invR = 1.0 / max(2.0, u_radius * spreadScale);
   float sMin = max(0.0, proj - u_radius * spreadScale * 1.12);
   float sMax = min(u_safeDist, proj + u_radius * spreadScale * 1.12);
   float sSpan = max(0.0, sMax - sMin);
   int nSteps = max(1, u_nSteps);
-  float sStep = sSpan / float(nSteps);
+  float effTipStepPx = max(0.45, u_radius * spreadScale * 0.022);
+  int localSteps = min(nSteps, max(1, int(ceil(sSpan / effTipStepPx))));
+  float sStep = sSpan / float(localSteps);
 
   vec2 dtx0 = wp - (u_from + u_dir * sMin);
   vec2 uv0 = vec2(
@@ -966,42 +1040,21 @@ void main() {
     -(u_dir.x * u_rotSin + u_dir.y * u_rotCos) * invR * 0.5 * sStep
   );
 
-  if (u_mode == 1 || u_mode == 3) {
-    vec2 uvEnd = uv0 + stepUv * float(nSteps);
-    vec2 uvSeg = vec2(
-      ((segRVec.x * u_rotCos - segRVec.y * u_rotSin) * invR + 1.0) * 0.5,
-      ((segRVec.x * u_rotSin + segRVec.y * u_rotCos) * invR + 1.0) * 0.5
-    );
-    vec2 uvBoxMin = min(uvSeg, min(uv0, uvEnd));
-    vec2 uvBoxMax = max(uvSeg, max(uv0, uvEnd));
-    float uvSpanPad = (u_mode == 1) ? (10.5 * 0.5 * invR) : 0.002;
-    if (uvBoxMax.x < u_tipUvBounds.x - uvSpanPad || uvBoxMin.x > u_tipUvBounds.z + uvSpanPad ||
-        uvBoxMax.y < u_tipUvBounds.y - uvSpanPad || uvBoxMin.y > u_tipUvBounds.w + uvSpanPad) {
-      outPaint = srcP;
-      outState = srcS;
-      return;
-    }
-  }
-
   float maxTipA = 0.0;
-  float maxBladeVert = 0.0;
   float bumpSum = 0.0;
   float alphaSum = 0.0;
   vec2 uvAccum = vec2(0.0);
   vec2 curUv = uv0;
 
   for (int k = 0; k <= 30; k++) {
-    if (k > nSteps) break;
+    if (k > localSteps) break;
     if (curUv.x >= 0.0 && curUv.x <= 1.0 && curUv.y >= 0.0 && curUv.y <= 1.0) {
       vec3 tSamp = texture(u_tip, curUv).rgb;
       if (tSamp.r > 0.015) {
-        float grayVert = mix(1.0 - tSamp.b * 0.55, tSamp.g, 0.35);
-        float vert = tSamp.r * clamp(0.35 + 0.85 * grayVert, 0.20, 1.25);
         bumpSum += tSamp.g * tSamp.r;
         uvAccum += curUv * tSamp.r;
         alphaSum += tSamp.r;
         maxTipA = max(maxTipA, tSamp.r);
-        maxBladeVert = max(maxBladeVert, vert);
       }
     }
     curUv += stepUv;
@@ -1009,7 +1062,6 @@ void main() {
   float bestBump = alphaSum > 0.001 ? (bumpSum / alphaSum) : 0.5;
   vec2 bestTipUv = alphaSum > 0.001 ? (uvAccum / alphaSum) : vec2(0.5);
 
-  // Smooth longitudinal wake continuity + bridging along sDir so moving patterned tips flow like creamy paint
   float wakeWindow = max(u_radius * 2.4, 28.0);
   bool isSameWake = (u_prevDistTotal > 0.001) && (srcS.b >= 0.0) && ((u_prevDistTotal - srcS.b) <= wakeWindow);
   if (isSameWake && maxTipA > 0.005) {
@@ -1025,8 +1077,6 @@ void main() {
     maxTipA = mix(maxTipA, smoothBridge, 0.82);
   }
 
-  // Lateral-only perimeter edge detector (perpendicular to stroke direction):
-  // Builds crisp side berms WITHOUT stamping cross-stroke waffle/staircase ridges!
   float absPerp = abs(dot(segRVec, sPerp)) * invR;
   float edgePileFactor = 0.0;
   vec2 worldTipPush = vec2(0.0);
@@ -1042,47 +1092,45 @@ void main() {
     worldTipPush = sPerp * (aLatP - aLatM);
   }
 
-  // Surface biome sampling is deferred inside each mode after cheap coverage early-outs!
+  float covSum = 0.0;
+  float loadedCovSum = 0.0;
+  float hairFactorSum = 0.0;
+  float loadWeightedSum = 0.0;
+  float smudgeWeightedSum = 0.0;
+  float maxClumpLoad = 0.0;
+  float maxClumpSmudge = 0.0;
+  vec4 clumpColWAccum = vec4(0.0);
+  vec3 clumpColRAccum = vec3(0.0);
+  float clumpZAccum = 0.0;
+  float clumpZWeight = 0.0;
+  float clumpContamAccum = 0.0;
+  float clumpColW = 0.0;
 
-  // =========================================================================
-  // MODE 0 (OIL IMPASTO BRUSH)
-  // =========================================================================
-  if (u_mode == 0) {
-    float covSum = 0.0;
-    float loadedCovSum = 0.0;
-    float hairFactorSum = 0.0;
-    float loadWeightedSum = 0.0;
-    float smudgeWeightedSum = 0.0;
-    float maxClumpLoad = 0.0;
-    float maxClumpSmudge = 0.0;
-    vec4 clumpColWAccum = vec4(0.0);
-    vec3 clumpColRAccum = vec3(0.0);
-    float clumpZAccum = 0.0;
-    float clumpZWeight = 0.0;
-    float clumpWetAccum = 0.0;
-    float clumpContamAccum = 0.0;
-    float clumpColW = 0.0;
-
+  if (wp.x >= u_clumpBounds.x && wp.x <= u_clumpBounds.z &&
+      wp.y >= u_clumpBounds.y && wp.y <= u_clumpBounds.w) {
+    vec2 padMaxR = vec2(u_maxClumpR);
     for (int i = 0; i < ${MAX_CLUMPS}; i++) {
       if (i >= u_clumpCount) break;
       vec4 c0 = texelFetch(u_clumpTex, ivec2(i, 0), 0);
-      vec4 c1 = texelFetch(u_clumpTex, ivec2(i, 1), 0);
-
       vec2 pA = c0.xy;
       vec2 pB = c0.zw;
+      vec2 bbMin = min(pA, pB) - padMaxR;
+      vec2 bbMax = max(pA, pB) + padMaxR;
+      if (wp.x < bbMin.x || wp.x > bbMax.x || wp.y < bbMin.y || wp.y > bbMax.y) continue;
+
+      vec4 c1 = texelFetch(u_clumpTex, ivec2(i, 1), 0);
       float clR = max(1.4, c1.x);
       vec2 cSeg = pB - pA;
-      float cLen = length(cSeg);
+      float cLenSq = dot(cSeg, cSeg);
+      float cT = cLenSq > 0.000001 ? clamp(dot(wp - pA, cSeg) / cLenSq, 0.0, 1.0) : 0.0;
+      vec2 cR = wp - (pA + cSeg * cT);
+      float cDistSq = dot(cR, cR);
+      if (cDistSq >= clR * clR) continue;
+
+      float cDist = sqrt(cDistSq);
+      float cLen = cLenSq > 0.000001 ? sqrt(cLenSq) : 0.0;
       vec2 cDir = cLen > 0.0005 ? (cSeg / cLen) : sDir;
       vec2 cPerp = vec2(-cDir.y, cDir.x);
-
-      float cProj = dot(wp - pA, cDir);
-      if (cProj < -clR || cProj > cLen + clR) continue;
-      float cT = clamp(cProj / max(0.001, cLen), 0.0, 1.0);
-      vec2 cClosest = pA + cSeg * cT;
-      vec2 cR = wp - cClosest;
-      float cDist = length(cR);
-      if (cDist >= clR) continue;
 
       float normD = cDist / clR;
       float coreW = clamp(1.0 - normD, 0.0, 1.0);
@@ -1097,15 +1145,18 @@ void main() {
       maxClumpLoad = max(maxClumpLoad, clLoad);
       maxClumpSmudge = max(maxClumpSmudge, clSmudge);
 
-      // As paint dries out, paint cohesion breaks: each large wet tuft contracts
-      // and splits progressively into 2 -> 4 -> 8 crisp individual dry bristle lines!
-      // High viscosity honey resists breaking apart and coherently bridges minor splits.
+      if (wEffCheck <= 0.001) continue;
+
       float clDry = 1.0 - smoothstep(0.04, 0.56, clLoad);
       float honeyCohesion = honeyCohes * (1.0 - clDry * 0.65);
       float shrinkScale = mix(mix(1.0, 0.60, clDry * 0.74), 1.0, honeyCohesion * 0.62);
       float tightNormD = clamp(normD / shrinkScale, 0.0, 1.0);
       float tightCoreW = clamp(1.0 - tightNormD, 0.0, 1.0);
       tightCoreW = tightCoreW * tightCoreW * (3.0 - 2.0 * tightCoreW);
+
+      float dryCoreW = mix(coreW, tightCoreW, clDry);
+      float wEff = dryCoreW * c1.y;
+      if (wEff <= 0.001) continue;
 
       float phase = c1.w;
       float effFiberSpan = clR * shrinkScale;
@@ -1125,480 +1176,581 @@ void main() {
       float hairMix = mix(u_hairContrast * 0.45, max(0.76, u_hairContrast), smoothstep(0.12, 0.80, clDry)) * (1.0 - honeyCohesion * 0.65);
       float hairShaped = mix(1.0, fiberSharp, clamp(hairMix, 0.0, 0.98));
 
-      float dryCoreW = mix(coreW, tightCoreW, clDry);
-      float wEff = dryCoreW * c1.y;
+      covSum += wEff;
+      float clHasPaint = clamp((clLoad - 0.008) / 0.14, 0.0, 1.0);
+      float clHasSmudge = clamp((clSmudge - 0.004) / 0.22, 0.0, 1.0);
+      float gapFloor = mix(mix(0.76, 0.03, clDry), 0.94, honeyCohesion * 0.75);
+      float hairMask = gapFloor + (1.0 - gapFloor) * hairShaped;
+      loadedCovSum += wEff * clHasPaint * hairMask;
+      hairFactorSum += wEff * hairShaped;
+      loadWeightedSum += wEff * clLoad;
+      smudgeWeightedSum += wEff * clSmudge;
 
-      if (wEffCheck > 0.001 && wEff > 0.001) {
-        covSum += wEff;
-        float clHasPaint = clamp((clLoad - 0.008) / 0.14, 0.0, 1.0);
-        float clHasSmudge = clamp((clSmudge - 0.004) / 0.22, 0.0, 1.0);
-        float gapFloor = mix(mix(0.76, 0.03, clDry), 0.94, honeyCohesion * 0.75);
-        float hairMask = gapFloor + (1.0 - gapFloor) * hairShaped;
-        loadedCovSum += wEff * clHasPaint * hairMask;
-        hairFactorSum += wEff * hairShaped;
-        loadWeightedSum += wEff * clLoad;
-        smudgeWeightedSum += wEff * clSmudge;
-
-        float colActive = max(clHasPaint, clHasSmudge);
-        float cW = wEff * hairMask * colActive;
-        if (cW > 0.0001) {
-          if (u_physicalMix == 1) {
-            vec4 latW = texelFetch(u_reservoir, ivec2(i, 2), 0);
-            vec3 latR = texelFetch(u_reservoir, ivec2(i, 3), 0).rgb;
-            clumpColWAccum += latW * cW;
-            clumpColRAccum += latR * cW;
-          } else {
-            clumpColRAccum += res.rgb * cW;
-          }
-          clumpContamAccum += clamp(resZ.b, 0.0, 1.0) * cW;
-          clumpColW += cW;
-        }
-        float carryW = wEff * hairMask * max(clHasPaint * clamp(resZ.b, 0.0, 1.0), clHasSmudge);
-        if (carryW > 0.001) {
-          clumpZAccum += resZ.r * carryW;
-          clumpZWeight += carryW;
-        }
-      }
-    }
-
-    // Cohesive knife-like body when loaded -> breaks sharply into jagged bristle notches & tooth specks on exit
-    float clumpCov = clamp(covSum * 0.92, 0.0, 1.0);
-    float loadAvg = covSum > 0.001 ? clamp(loadWeightedSum / covSum, 0.0, 1.0) : texelFetch(u_reservoir, ivec2(0, 0), 0).a;
-    float smudgeAvg = covSum > 0.001 ? clamp(smudgeWeightedSum / covSum, 0.0, 1.0) : 0.0;
-    float clumpZCarry = clumpZWeight > 0.003 ? max(0.0, clumpZAccum / clumpZWeight) : 0.0;
-    float contamAvg = clumpColW > 0.0005 ? clamp(clumpContamAccum / clumpColW, 0.0, 1.0) : 0.0;
-    float activeLoadedLoad = loadedCovSum > 0.005 ? clamp(loadWeightedSum / max(loadedCovSum, 0.005), 0.0, 1.0) : 0.0;
-    float loadedMarksCov = clamp(loadedCovSum * 1.22, 0.0, 1.0) * smoothstep(0.01, 0.22, maxTipA + clumpCov * 0.35);
-    float effLoad = mix(loadAvg, max(loadAvg, activeLoadedLoad), smoothstep(0.04, 0.28, loadedMarksCov) * 0.76);
-    float dryCov = 1.0 - smoothstep(0.03, 0.36, effLoad);
-    float tipMaskScale = smoothstep(0.35, 0.92, u_clumpSizeScale) * (1.0 - dryCov * 0.68);
-    float rawBodyCov = clamp(max(maxTipA * tipMaskScale, clumpCov * smoothstep(0.01, 0.25, maxTipA + clumpCov * 0.35)), 0.0, 1.0);
-    float bodyCohesion = smoothstep(0.14, 0.60, clumpCov);
-    float solidFullBodyW = smoothstep(0.14, 0.44, effLoad) * bodyCohesion;
-    float normCov = clamp(mix(loadedMarksCov, rawBodyCov, solidFullBodyW), 0.0, 1.0);
-
-    if (rawBodyCov <= 0.008) {
-      outPaint = srcP;
-      outState = srcS;
-      return;
-    }
-
-    vec4 surf = (u_hasSurface == 1)
-      ? querySurfaceMap(wp)
-      : vec4(0.5, 0.5, 0.5, 0.0);
-    float sHeight = surf.r;
-    vec2 sSlope = (surf.gb - 0.5) * 2.0;
-    float sCavity = surf.a;
-    vec2 sTangent = vec2(-sSlope.y, sSlope.x);
-
-    float centerMask = smoothstep(0.92, 0.18, absPerp);
-    float sideBermMask = smoothstep(0.55, 0.94, absPerp) * smoothstep(1.22, 0.95, absPerp) * rawBodyCov;
-    float outerBermMask = clamp(max(edgePileFactor * 0.92, sideBermMask * 0.85), 0.0, 1.0);
-
-    // Continuous across-brush subtle hair grain blended with splitting clump fibers
-    float acrossU = dot(segRVec, sPerp) * invR;
-    float maxSafeFreq = max(14.0, (u_radius * 0.85) / max(0.45, u_clumpSizeScale));
-    float f1Freq = min(maxSafeFreq, 28.0 / clamp(u_clumpSizeScale, 0.45, 2.0));
-    float f2Freq = min(maxSafeFreq * 1.7, 62.0 / clamp(u_clumpSizeScale, 0.45, 2.0));
-    float fineHair = 0.5 + 0.34 * sin(acrossU * f1Freq) + 0.16 * sin(acrossU * f2Freq + 1.3);
-    float dryStage = 1.0 - smoothstep(0.015, 0.44, effLoad);
-    float clumpHair = covSum > 0.001 ? clamp(hairFactorSum / covSum, 0.0, 1.0) : 0.75;
-    float rawHair = mix(clumpHair, fineHair, mix(0.28, 0.22, dryStage));
-
-    // PRESSURE CRUSH & BINGHAM VISCOSITY TOPOLOGY:
-    // Watery paint (0%) obeys pressure crush strongly -> flattens & pushes out to the edges.
-    // Buttery oil (70%) keeps balanced sculptural hills & berms.
-    // Heavy honey (100%) resists flattening and coherently reassembles into a smooth convex dome!
-    float crushAmt = clamp(u_pressureCrush, 0.0, 1.0);
-    float baseCrushCurve = smoothstep(0.04, 0.92, crushAmt);
-    float viscCrushMult = clamp(1.50 - 0.18 * visc - 1.08 * visc * visc * visc, 0.24, 1.50);
-    float crushCurve = clamp(baseCrushCurve * viscCrushMult, 0.0, 1.0);
-    float hairReassemble = honeyCohes * 0.72 * (1.0 - dryStage * 0.60);
-    float hairVisibility = clamp(mix(0.18, 0.92, max(max(crushCurve, u_furrowDepth * 0.58), dryStage * 0.92)) * (1.0 - hairReassemble * 0.65), 0.10, 0.98);
-    float dryHairSharp = smoothstep(mix(0.04, 0.26, dryStage), mix(0.96, 0.76, dryStage), rawHair);
-    float hairAvg = mix(1.0, mix(0.62, 1.0, dryHairSharp) * mix(1.0, dryHairSharp, dryStage * 0.72), hairVisibility * mix(u_hairContrast, 1.0, dryStage * 0.65));
-    hairAvg = mix(hairAvg, 1.0, hairReassemble);
-
-    // Continuous capsule sweep weight -> ZERO 3.5px discrete cap striping!
-    float stepTravelFrac = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(1.8, u_radius * 0.28), 0.06, 1.0);
-    float leadSweep = smoothstep(-u_radius * 0.85, u_safeDist + u_radius * 0.25, proj);
-    float wakeUpdateW = isSameWake
-      ? clamp(normCov * mix(0.42 * stepTravelFrac + 0.18, 1.0, leadSweep * stepTravelFrac), 0.0, normCov)
-      : normCov;
-    float physWakeW = isSameWake
-      ? clamp(rawBodyCov * mix(0.42 * stepTravelFrac + 0.18, 1.0, leadSweep * stepTravelFrac), 0.0, rawBodyCov)
-      : rawBodyCov;
-
-    // Directional shear & multi-tap smudge advection + symmetric local equilibrium:
-    // Dry bristles comb crisp streaks and move existing paint + height forward without blowing out holes.
-    float shearBaseH = (u_stackHeight == 1) ? max(0.0, srcS.r) : 0.0;
-    float shearSurfExpose = 1.0 - smoothstep(mix(0.28, 0.06, u_heightShield), mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief), shearBaseH) * smoothstep(0.0, 0.12, u_heightShield);
-    float dryShearContract = mix(1.0, 0.68, dryStage * 0.65);
-    float dispScale = mix(1.38, 0.42, visc) * (0.35 + 0.65 * clamp(srcS.r * 0.22 + srcS.g, 0.0, 1.0)) * dryShearContract;
-    float slipVelMult = (u_hasSurface == 1) ? mix(1.0, mix(0.70, 1.45, u_surfSlip), shearSurfExpose) : 1.0;
-    float tanSign = (dot(sTangent, sDir) >= 0.0) ? 1.0 : -1.0;
-    vec2 grainPush = (u_hasSurface == 1)
-      ? (sTangent * (tanSign * u_surfChannel * 0.90) - sSlope * (u_surfChannel * 0.45)) * (1.15 - visc * 0.60) * rawBodyCov * shearSurfExpose
-      : vec2(0.0);
-    float latNorm = clamp(dot(segRVec, sPerp) * invR * 2.0, -1.0, 1.0);
-    vec2 pullVec = (sDir * (1.2 + min(4.5, u_safeDist * 0.35)) + sPerp * (latNorm * crushCurve * mix(1.4, 2.2, waterFluid)) - worldTipPush * 1.4) * dispScale * slipVelMult + grainPush;
-    float advLen = length(pullVec);
-    if (advLen > 6.0) pullVec *= (6.0 / advLen);
-    vec2 advUv = clamp(v_uv - pullVec * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-    if (!inSelWorld(u_simOrigin + advUv * 1024.0)) advUv = v_uv;
-
-    vec4 advP = texture(u_paint, advUv);
-    float advH = samplePhysH(advUv);
-    float advWet = texture(u_state, advUv).g;
-    float baseH = (u_stackHeight == 1) ? srcS.r : 0.0;
-    float blendH = mix(baseH, advH, clamp(rawBodyCov * (0.28 + 0.42 * max(srcS.g, 0.2)) * mix(1.0, 0.65, dryStage), 0.0, 0.75));
-
-    // Multi-tap upstream carry along -sDir for real paint & height spreading on canvas
-    float reachBase = clamp(2.0 + min(u_safeDist, 14.0) * 0.65, 2.2, 10.5) * mix(1.0, 0.85, dryStage);
-    vec2 uvU2 = clamp(v_uv - (sDir * (reachBase * 0.55) + sPerp * (latNorm * crushCurve * 0.8)) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-    vec2 uvU3 = clamp(v_uv - (sDir * reachBase) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-    if (!inSelWorld(u_simOrigin + uvU2 * 1024.0)) uvU2 = advUv;
-    if (!inSelWorld(u_simOrigin + uvU3 * 1024.0)) uvU3 = advUv;
-    vec4 pU2 = texture(u_paint, uvU2);
-    vec4 pU3 = texture(u_paint, uvU3);
-    vec4 stU2 = texture(u_state, uvU2);
-    vec4 stU3 = texture(u_state, uvU3);
-    vec4 dirCarryP = advP * 0.50 + pU2 * 0.32 + pU3 * 0.18;
-    float hU2 = samplePhysH(uvU2);
-    float hU3 = samplePhysH(uvU3);
-    float dirCarryH = advH * 0.50 + hU2 * 0.32 + hU3 * 0.18;
-    float dirCarryWet = advWet * 0.50 + stU2.g * 0.32 + stU3.g * 0.18;
-
-    // MODE 0: UNIFIED OIL PAINT (CONVEX HILL -> CONCAVE CRUSH + KNIFE DISTRIBUTION + CRISP TOOTH EXIT)
-    // When brush is out of paint & smudge carry over blank canvas, leave pixel untouched BEFORE neighbor/noise fetches!
-    if (loadAvg <= 0.008 && maxClumpLoad <= 0.008 && smudgeAvg <= 0.004 && maxClumpSmudge <= 0.004 && srcP.a <= 0.003 && dirCarryP.a <= 0.003) {
-      outPaint = srcP;
-      outState = srcS;
-      return;
-    }
-
-    // Symmetric local 4-neighbor average so thick regions conserve paint mass & z-height without wiping holes
-    float locStep = mix(1.8, 3.2, crushCurve);
-    vec4 locPSum = srcP * 0.36;
-    float locHSum = baseH * 0.36;
-    float locW = 0.36;
-    vec2 nOff[4] = vec2[4](
-      vec2(locStep, 0.0), vec2(-locStep, 0.0),
-      vec2(0.0, locStep), vec2(0.0, -locStep)
-    );
-    for (int nk = 0; nk < 4; nk++) {
-      vec2 nUv = clamp(v_uv + nOff[nk] * u_texel, u_uvClamp.xy, u_uvClamp.zw);
-      if (inSelWorld(u_simOrigin + nUv * 1024.0)) {
-        locPSum += texture(u_paint, nUv) * 0.16;
-        locHSum += samplePhysH(nUv) * 0.16;
-        locW += 0.16;
-      }
-    }
-    vec4 localAvgP = locPSum / max(locW, 0.001);
-    float localAvgH = locHSum / max(locW, 0.001);
-
-    // Progressive Height-to-Surface Interaction:
-    // High z-height / fresh impasto seals smooth paint on top (surfExpose -> 0),
-    // while lower paint approaching the canvas surface progressively grabs tooth & weave (surfExpose -> 1).
-    float existH = max(baseH, localAvgH * 0.85);
-    float loadFactor = clamp(smoothstep(0.10, 0.44, effLoad) * (0.32 + 0.68 * effLoad), 0.0, 1.0);
-    float denseFlow = clamp(u_paintSupply * u_strokeOpacity, 0.0, 1.0);
-    float viscHeightScale = clamp(0.16 + 1.20 * pow(visc, 1.02), 0.16, 1.38);
-    float domeRebound = honeyCohes * 0.42 * (1.0 - dryStage * 0.55);
-    float effShapeCrush = clamp(crushCurve * (1.0 - domeRebound), 0.0, 1.0);
-    float rawSlabH = max(0.0, u_impasto) * 5.0 * (0.45 + 0.55 * bestBump) * normCov * loadFactor * denseFlow * viscHeightScale * selA;
-    float hillDome = pow(clamp(1.0 - absPerp * absPerp, 0.0, 1.0), mix(0.72, 0.56, honeyCohes));
-    float convexProfile = mix(0.32, 1.38, hillDome);
-    float concaveProfile = mix(1.0, mix(0.20, 0.08, waterFluid), effShapeCrush);
-    float shapeProfile = mix(convexProfile, concaveProfile, effShapeCrush);
-    float sideExtrudeBoost = 1.0 + outerBermMask * crushCurve * mix(1.45, 0.65, honeyCohes);
-    float bermLipH = outerBermMask * crushCurve * u_impasto * (4.2 + 5.2 * crushCurve) * loadFactor * denseFlow * viscHeightScale;
-    float estFreshH = rawSlabH * shapeProfile + bermLipH * sideExtrudeBoost * 0.48;
-    float projH = max(existH, existH * 0.65 + estFreshH * (1.0 - dryStage * 0.55));
-
-    float shieldBias = smoothstep(0.0, 0.12, u_heightShield);
-    float sealFloor = mix(0.28, 0.06, u_heightShield);
-    float sealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
-    float surfExpose = (1.0 - smoothstep(sealFloor, sealTop, projH) * shieldBias) * (1.0 - honeyCohes * 0.45 * (1.0 - dryStage));
-
-    // Organic multi-scale canvas grain + directional drag fibers (matches knife tooth grip)
-    float fineGrain = sampleNoiseLut(wp * 0.55, 0);
-    float broadGrain = sampleNoiseLut(wp * 0.085, 1);
-    vec2 odCoord = vec2(dot(wp, sDir) * 0.052, dot(wp, sPerp) * 0.76);
-    float dragFibers = sampleNoiseLut(odCoord, 2);
-
-    float resistVal = (u_hasSurface == 1) ? clamp(u_surfResist, 0.0, 1.0) : 0.72;
-    float rawPaperH = (u_hasSurface == 1)
-      ? clamp(sHeight * (0.82 - 0.08 * resistVal) + (1.0 - sCavity) * 0.18 + 0.14 * u_surfRelief * (sHeight - 0.5) - sCavity * 0.18 * resistVal, 0.0, 1.0)
-      : clamp(0.24 + 0.46 * fineGrain + 0.30 * broadGrain, 0.0, 1.0);
-    float basePaperTooth = (u_hasSurface == 1)
-      ? clamp(rawPaperH * 0.76 + fineGrain * 0.16 + broadGrain * 0.08, 0.0, 1.0)
-      : rawPaperH;
-
-    // Combine surface tooth with bristle notches & outer edge breakup so exit splits crisply into tooth islands
-    float bristleNotch = (dryHairSharp - 0.46) * mix(0.06, 0.34, dryStage) + (dragFibers - 0.50) * 0.14 * dryStage;
-    float edgeBreak = smoothstep(0.66, 1.0, absPerp) * (0.08 + 0.16 * dryStage);
-    float gripRelief = clamp(basePaperTooth + bristleNotch - edgeBreak, 0.0, 1.0);
-
-    float tailLoad = max(effLoad, maxClumpLoad * 0.65);
-    float workEffort = clamp(u_pressure * 0.48 + crushCurve * 0.22 + u_paintSupply * 0.26 + srcP.a * 0.28, 0.0, 1.35);
-    float wetThresh = clamp((0.26 - workEffort * 0.44) * resistVal + waterFluid * crushCurve * centerMask * 0.24, -0.25, 0.46);
-    float dryThresh = clamp(0.34 + 0.59 * dryStage - u_pressure * 0.08, 0.26, 0.94);
-    float toothThresh = mix(wetThresh, dryThresh, pow(dryStage, 0.78));
-
-    float toothEdge = mix(0.09, 0.032, smoothstep(0.15, 0.75, dryStage));
-    float crispTooth = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, gripRelief);
-    float valleyKeepFloor = mix(0.28, 0.0, smoothstep(0.06, 0.38, dryStage));
-    float softTooth = valleyKeepFloor + (1.0 - valleyKeepFloor) * crispTooth;
-    float dryGate = max(surfExpose, dryStage * 0.90);
-    float toothInfluence = (u_hasSurface == 1)
-      ? clamp(mix(resistVal * max(0.55, u_surfToothWeight), max(resistVal, 0.85), dryStage) * dryGate, 0.0, 1.0)
-      : clamp(mix(0.22, 0.96, dryStage) * dryGate, 0.0, 1.0);
-    float toothCatch = mix(1.0, softTooth, toothInfluence);
-    float dryMinFloor = mix(0.04, 0.0, dryStage);
-    toothCatch = clamp(mix(toothCatch, 1.0, crushCurve * (1.0 - dryStage) * (1.0 - surfExpose * 0.55) * 0.45), dryMinFloor, 1.0);
-
-    vec3 brushCol = u_tubeColorFallback();
-    if (clumpColW > 0.0005) {
-      float invCcw = 1.0 / clumpColW;
-      brushCol = (u_physicalMix == 1) ? mixboxFromAccum(clumpColWAccum, clumpColRAccum, invCcw) : clamp(clumpColRAccum * invCcw, 0.0, 1.0);
-    }
-    if (u_hasSurface == 1) {
-      float surfTone = (sHeight - 0.5) * u_surfRelief * surfExpose * (10.0 / 255.0);
-      brushCol = clamp(brushCol + vec3(surfTone), 0.0, 1.0);
-    }
-
-    // Cohesive knife-like solid coat while loaded; on exit, caught teeth stay crisp & opaque and stop cleanly at 0.8%
-    float loadAlphaGate = smoothstep(0.008, 0.024, tailLoad);
-    float dryScumbleAlpha = mix(1.0, 0.28 + 0.72 * smoothstep(0.012, 0.16, tailLoad), dryStage);
-    float hairOpacityMod = mix(mix(0.88, 1.0, hairAvg), 0.78 + 0.22 * dryHairSharp, dryStage);
-    float flowRate = (u_paintSupply <= 0.001 ? 0.0 : clamp(0.05 + 0.95 * pow(u_paintSupply, 1.1), 0.0, 1.0)) * selA;
-    // Under heavy crush, watery (0%) paint squeezes thinner in the center & pools at pushed edges;
-    // viscous oil/honey retains opaque body across the stroke.
-    float centerPushThin = waterFluid * crushCurve * centerMask * (0.26 + 0.22 * u_pressure) * (1.0 - dryStage * 0.65);
-    float rimPoolBoost = waterFluid * crushCurve * smoothstep(0.42, 0.92, absPerp) * 0.18;
-    float viscCoatMod = clamp((1.0 - centerPushThin) + rimPoolBoost, 0.38, 1.15);
-
-    float fullRaw = clamp(normCov * viscCoatMod, 0.0, 1.0) * hairOpacityMod * toothCatch * dryScumbleAlpha * loadAlphaGate;
-    float fullStep = isSameWake
-      ? clamp(fullRaw * max(mix(0.45, 0.72, dryStage), wakeUpdateW / max(0.01, normCov)), 0.0, 1.0)
-      : clamp(fullRaw, 0.0, 1.0);
-    float opacCeil = clamp(u_strokeOpacity, 0.0, 0.995);
-    float glazeStep;
-    if (!isSameWake) {
-      glazeStep = clamp(opacCeil * flowRate * fullRaw, 0.0, 1.0);
-    } else {
-      float ds = clamp(u_safeDist / max(3.5, u_radius * 1.15), 0.004, 0.65);
-      float wakeW = mix(0.45, 1.0, clamp(wakeUpdateW / max(0.01, normCov), 0.0, 1.0));
-      float rateK = -log(max(0.005, 1.0 - opacCeil * flowRate));
-      float glazeShape = clamp(normCov * viscCoatMod * mix(1.0, hairOpacityMod * toothCatch, mix(0.30, 0.92, dryStage)) * dryScumbleAlpha * loadAlphaGate, 0.0, 1.0);
-      glazeStep = clamp((1.0 - exp(-rateK * ds * wakeW)) * glazeShape, 0.0, 1.0);
-    }
-    float freshAlpha = mix(glazeStep, clamp(fullStep * flowRate, 0.0, 1.0), smoothstep(0.85, 0.995, u_strokeOpacity));
-
-    // Energy-conserving directional paint smudge + carried dry smudge (on thin/blank canvas only) + bristle-fiber raking
-    float bareCanvasCarry = 1.0 - smoothstep(0.06, 0.55, srcP.a);
-    float dryCarryTarget = max(smudgeAvg, maxClumpSmudge * 0.45) * rawBodyCov * (0.35 + 0.65 * dryHairSharp) * toothCatch * dryStage * bareCanvasCarry * selA;
-    vec4 smudgeEffP = (dirCarryP.a > 0.012) ? dirCarryP : localAvgP;
-    float smudgeAvail = smoothstep(0.008, 0.08, max(dirCarryP.a, localAvgP.a));
-    float dryFiberRake = mix(1.0, clamp(dryHairSharp * 1.25 * (0.32 + 0.68 * toothCatch), 0.0, 1.0), dryStage);
-    float visMove = mix(0.24 + 0.56 * (1.0 - visc) + 0.24 * u_pickupRatio, 0.58 + 0.42 * u_pickupRatio, dryStage);
-    float smudgeMoveW = clamp(
-      max(wakeUpdateW, physWakeW * (0.35 + 0.65 * max(u_pressure, crushCurve * 0.85))) * dryFiberRake * visMove * smudgeAvail * selA,
-      0.0,
-      0.86
-    );
-
-    vec4 basePremul = srcP;
-    float srcColTrust = smoothstep(0.012, 0.055, srcP.a);
-    float dragColTrust = smoothstep(0.012, 0.055, smudgeEffP.a);
-    vec3 safeDragCol = smudgeEffP.a > 0.006 ? clamp(smudgeEffP.rgb / smudgeEffP.a, 0.0, 1.0) : brushCol;
-    vec3 dragCol = mix(brushCol, safeDragCol, dragColTrust);
-
-    if ((smudgeAvail > 0.002 && smudgeEffP.a > 0.006 && smudgeMoveW > 0.001) || dryCarryTarget > 0.004) {
-      if (u_alphaLock == 1) {
-        if (srcP.a > 0.002) {
-          vec3 safeSrcCol = clamp(srcP.rgb / srcP.a, 0.0, 1.0);
-          vec3 curCol = mix(dragCol, safeSrcCol, srcColTrust);
-          float cMix = smudgeMoveW * clamp(smudgeEffP.a / max(srcP.a * 1.15 + smudgeEffP.a, 0.001), 0.08, 0.80);
-          vec3 mCol = (cMix > 0.001) ? mixPaintCol(curCol, dragCol, cMix, u_physicalMix) : curCol;
-          if (dryCarryTarget > 0.004 && clumpColW > 0.0005) {
-            mCol = mixPaintCol(mCol, brushCol, clamp(dryCarryTarget * 0.55, 0.0, 0.65), u_physicalMix);
-          }
-          basePremul = vec4(clamp(mCol, 0.0, 1.0) * srcP.a, srcP.a);
-        }
-      } else {
-        float pressScale = mix(0.98, 0.86 + 0.14 * u_pressure, dryStage);
-        float dragToothGate = mix(1.0, toothCatch, clamp(surfExpose * toothInfluence * (0.45 + 0.55 * bareCanvasCarry), 0.0, 0.92));
-        float targetDragA = dirCarryP.a * pressScale * dragToothGate;
-        float avgToothA = localAvgP.a * mix(0.98, 0.78 * dragToothGate, bareCanvasCarry * clamp(surfExpose * toothInfluence, 0.0, 1.0));
-        float depositTarget = max(max(targetDragA, avgToothA), dryCarryTarget);
-        float outBaseA = srcP.a;
-        if (srcP.a < depositTarget) {
-          float pullRate = max(smudgeMoveW * 0.78, dryCarryTarget * (0.42 + 0.45 * u_pressure));
-          outBaseA = mix(srcP.a, depositTarget, clamp(pullRate, 0.0, 0.88));
+      float colActive = max(clHasPaint, clHasSmudge);
+      float cW = wEff * hairMask * colActive;
+      if (cW > 0.0001) {
+        if (u_physicalMix == 1) {
+          vec4 latW = texelFetch(u_reservoir, ivec2(i, 2), 0);
+          vec3 latR = texelFetch(u_reservoir, ivec2(i, 3), 0).rgb;
+          clumpColWAccum += latW * cW;
+          clumpColRAccum += latR * cW;
         } else {
-          // Conserving Z-to-Canvas Distribution: never erode painted pixels into white holes!
-          // Flattening thick z-height keeps paint opaque as it spreads into a thinner weave-hugging coat.
-          float zCoverFloor = smoothstep(0.015, 0.22, existH);
-          float conservEqA = max(max(localAvgP.a, dirCarryP.a), zCoverFloor);
-          float thinWipe = (1.0 - zCoverFloor * (1.0 - waterFluid * 0.45)) * clamp(crushCurve * u_pressure * mix(0.12, 0.34, waterFluid) * (1.0 - honeyCohes * 0.75), 0.0, 0.34);
-          float eqA = clamp(conservEqA * (1.0 - thinWipe), 0.0, 1.0);
-          outBaseA = (srcP.a > eqA)
-            ? mix(srcP.a, eqA, clamp(smudgeMoveW * mix(0.22, 0.48, waterFluid), 0.0, 0.48))
-            : srcP.a;
+          clumpColRAccum += res.rgb * cW;
         }
-        vec3 safeSrcCol = srcP.a > 0.006 ? clamp(srcP.rgb / srcP.a, 0.0, 1.0) : dragCol;
-        vec3 effSrcCol = safeSrcCol;
-        vec3 effDragCol = dragCol;
-        vec3 curCol = mix(effDragCol, effSrcCol, srcColTrust);
-        float cMix = srcP.a > 0.006
-          ? (smudgeMoveW * clamp(smudgeEffP.a / max(srcP.a * 1.15 + smudgeEffP.a, 0.001), 0.08, 0.80))
-          : 1.0;
-        vec3 mCol = (cMix > 0.001) ? mixPaintCol(curCol, effDragCol, cMix, u_physicalMix) : curCol;
-        if (dryCarryTarget > 0.004 && clumpColW > 0.0005) {
-          float carryBlend = clamp((dryCarryTarget / max(outBaseA, 0.015)) * (0.45 + 0.40 * u_pickupRatio), 0.0, 0.78);
-          mCol = mixPaintCol(mCol, brushCol, carryBlend, u_physicalMix);
-        }
-        basePremul = vec4(clamp(mCol, 0.0, 1.0) * outBaseA, outBaseA);
+        clumpContamAccum += clamp(resZ.b, 0.0, 1.0) * cW;
+        clumpColW += cW;
+      }
+      float carryW = wEff * hairMask * max(clHasPaint * clamp(resZ.b, 0.0, 1.0), clHasSmudge);
+      if (carryW > 0.001) {
+        clumpZAccum += resZ.r * carryW;
+        clumpZWeight += carryW;
       }
     }
+  }
 
-    vec4 finalP;
-    if (freshAlpha <= 0.00015) {
-      finalP = basePremul;
-    } else if (basePremul.a <= 0.0005) {
-      finalP = vec4(brushCol * freshAlpha, freshAlpha);
-    } else {
-      float outA = clamp(freshAlpha + basePremul.a * (1.0 - freshAlpha * (0.85 + 0.14 * u_viscosity)), 0.0, 1.0);
-      float stirShield = smoothstep(0.25, 0.92, basePremul.a);
-      float depositMix = clamp((freshAlpha / max(0.001, outA)) * mix(1.0, mix(1.0, 0.58, u_pickupRatio * 0.55), stirShield), 0.0, 1.0);
-      vec3 rawBaseCol = clamp(basePremul.rgb / basePremul.a, 0.0, 1.0);
-      vec3 baseCol = mix(brushCol, rawBaseCol, smoothstep(0.008, 0.04, basePremul.a));
-      vec3 mixedCol = mixPaintCol(baseCol, brushCol, depositMix, u_physicalMix);
-      finalP = vec4(clamp(mixedCol * outA, 0.0, outA), outA);
+  float clumpCov = clamp(covSum * 0.92, 0.0, 1.0);
+  float loadAvg = covSum > 0.001 ? clamp(loadWeightedSum / covSum, 0.0, 1.0) : texelFetch(u_reservoir, ivec2(0, 0), 0).a;
+  float smudgeAvg = covSum > 0.001 ? clamp(smudgeWeightedSum / covSum, 0.0, 1.0) : 0.0;
+  float clumpZCarry = clumpZWeight > 0.003 ? max(0.0, clumpZAccum / clumpZWeight) : 0.0;
+  float contamAvg = clumpColW > 0.0005 ? clamp(clumpContamAccum / clumpColW, 0.0, 1.0) : 0.0;
+  float activeLoadedLoad = loadedCovSum > 0.005 ? clamp(loadWeightedSum / max(loadedCovSum, 0.005), 0.0, 1.0) : 0.0;
+  float loadedMarksCov = clamp(loadedCovSum * 1.22, 0.0, 1.0) * smoothstep(0.01, 0.22, maxTipA + clumpCov * 0.35);
+  float effLoad = mix(loadAvg, max(loadAvg, activeLoadedLoad), smoothstep(0.04, 0.28, loadedMarksCov) * 0.76);
+  float dryCov = 1.0 - smoothstep(0.03, 0.36, effLoad);
+  float tipMaskScale = smoothstep(0.35, 0.92, u_clumpSizeScale) * (1.0 - dryCov * 0.68);
+  float rawBodyCov = clamp(max(maxTipA * tipMaskScale, clumpCov * smoothstep(0.01, 0.25, maxTipA + clumpCov * 0.35)), 0.0, 1.0);
+  float bodyCohesion = smoothstep(0.14, 0.60, clumpCov);
+  float solidFullBodyW = smoothstep(0.14, 0.44, effLoad) * bodyCohesion;
+  float normCov = clamp(mix(loadedMarksCov, rawBodyCov, solidFullBodyW), 0.0, 1.0);
+
+  if (rawBodyCov <= 0.008) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  vec4 surf = (u_hasSurface == 1)
+    ? querySurfaceMap(wp)
+    : vec4(0.5, 0.5, 0.5, 0.0);
+  float sHeight = surf.r;
+  vec2 sSlope = (surf.gb - 0.5) * 2.0;
+  float sCavity = surf.a;
+  vec2 sTangent = vec2(-sSlope.y, sSlope.x);
+
+  float centerMask = smoothstep(0.92, 0.18, absPerp);
+  float sideBermMask = smoothstep(0.55, 0.94, absPerp) * smoothstep(1.22, 0.95, absPerp) * rawBodyCov;
+  float outerBermMask = clamp(max(edgePileFactor * 0.92, sideBermMask * 0.85), 0.0, 1.0);
+
+  float acrossU = dot(segRVec, sPerp) * invR;
+  float maxSafeFreq = max(14.0, (u_radius * 0.85) / max(0.45, u_clumpSizeScale));
+  float f1Freq = min(maxSafeFreq, 28.0 / clamp(u_clumpSizeScale, 0.45, 2.0));
+  float f2Freq = min(maxSafeFreq * 1.7, 62.0 / clamp(u_clumpSizeScale, 0.45, 2.0));
+  float fineHair = 0.5 + 0.34 * sin(acrossU * f1Freq) + 0.16 * sin(acrossU * f2Freq + 1.3);
+  float dryStage = 1.0 - smoothstep(0.015, 0.44, effLoad);
+  float clumpHair = covSum > 0.001 ? clamp(hairFactorSum / covSum, 0.0, 1.0) : 0.75;
+  float rawHair = mix(clumpHair, fineHair, mix(0.28, 0.22, dryStage));
+
+  float crushAmt = clamp(u_pressureCrush, 0.0, 1.0);
+  float baseCrushCurve = smoothstep(0.04, 0.92, crushAmt);
+  float viscCrushMult = clamp(1.50 - 0.18 * visc - 1.08 * visc * visc * visc, 0.24, 1.50);
+  float crushCurve = clamp(baseCrushCurve * viscCrushMult, 0.0, 1.0);
+  float hairReassemble = honeyCohes * 0.72 * (1.0 - dryStage * 0.60);
+  float hairVisibility = clamp(mix(0.18, 0.92, max(max(crushCurve, u_furrowDepth * 0.58), dryStage * 0.92)) * (1.0 - hairReassemble * 0.65), 0.10, 0.98);
+  float dryHairSharp = smoothstep(mix(0.04, 0.26, dryStage), mix(0.96, 0.76, dryStage), rawHair);
+  float hairAvg = mix(1.0, mix(0.62, 1.0, dryHairSharp) * mix(1.0, dryHairSharp, dryStage * 0.72), hairVisibility * mix(u_hairContrast, 1.0, dryStage * 0.65));
+  hairAvg = mix(hairAvg, 1.0, hairReassemble);
+
+  float stepTravelFrac = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(1.8, u_radius * 0.28), 0.06, 1.0);
+  float leadSweep = smoothstep(-u_radius * 0.85, u_safeDist + u_radius * 0.25, proj);
+  float wakeUpdateW = isSameWake
+    ? clamp(normCov * mix(0.42 * stepTravelFrac + 0.18, 1.0, leadSweep * stepTravelFrac), 0.0, normCov)
+    : normCov;
+  float physWakeW = isSameWake
+    ? clamp(rawBodyCov * mix(0.42 * stepTravelFrac + 0.18, 1.0, leadSweep * stepTravelFrac), 0.0, rawBodyCov)
+    : rawBodyCov;
+
+  float shearBaseH = (u_stackHeight == 1) ? max(0.0, srcS.r) : 0.0;
+  float shearSurfExpose = 1.0 - smoothstep(mix(0.28, 0.06, u_heightShield), mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief), shearBaseH) * smoothstep(0.0, 0.12, u_heightShield);
+  float dryShearContract = mix(1.0, 0.68, dryStage * 0.65);
+  float dispScale = mix(1.38, 0.42, visc) * (0.35 + 0.65 * clamp(srcS.r * 0.22 + srcS.g, 0.0, 1.0)) * dryShearContract;
+  float slipVelMult = (u_hasSurface == 1) ? mix(1.0, mix(0.70, 1.45, u_surfSlip), shearSurfExpose) : 1.0;
+  float tanSign = (dot(sTangent, sDir) >= 0.0) ? 1.0 : -1.0;
+  vec2 grainPush = (u_hasSurface == 1)
+    ? (sTangent * (tanSign * u_surfChannel * 0.90) - sSlope * (u_surfChannel * 0.45)) * (1.15 - visc * 0.60) * rawBodyCov * shearSurfExpose
+    : vec2(0.0);
+  float latNorm = clamp(dot(segRVec, sPerp) * invR * 2.0, -1.0, 1.0);
+  vec2 pullVec = (sDir * (1.2 + min(4.5, u_safeDist * 0.35)) + sPerp * (latNorm * crushCurve * mix(1.4, 2.2, waterFluid)) - worldTipPush * 1.4) * dispScale * slipVelMult + grainPush;
+  float advLen = length(pullVec);
+  if (advLen > 6.0) pullVec *= (6.0 / advLen);
+  vec2 advUv = clamp(v_uv - pullVec * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+  if (!inSelWorld(u_simOrigin + advUv * 1024.0)) advUv = v_uv;
+
+  vec4 advP = texture(u_paint, advUv);
+  float advH = samplePhysH(advUv);
+  float advWet = texture(u_state, advUv).g;
+  float baseH = (u_stackHeight == 1) ? srcS.r : 0.0;
+
+  float reachBase = clamp(2.0 + min(u_safeDist, 14.0) * 0.65, 2.2, 10.5) * mix(1.0, 0.85, dryStage);
+  vec2 uvU2 = clamp(v_uv - (sDir * (reachBase * 0.55) + sPerp * (latNorm * crushCurve * 0.8)) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+  vec2 uvU3 = clamp(v_uv - (sDir * reachBase) * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+  if (!inSelWorld(u_simOrigin + uvU2 * 1024.0)) uvU2 = advUv;
+  if (!inSelWorld(u_simOrigin + uvU3 * 1024.0)) uvU3 = advUv;
+  vec4 pU2 = texture(u_paint, uvU2);
+  vec4 pU3 = texture(u_paint, uvU3);
+  vec4 stU2 = texture(u_state, uvU2);
+  vec4 stU3 = texture(u_state, uvU3);
+  vec4 dirCarryP = advP * 0.50 + pU2 * 0.32 + pU3 * 0.18;
+  float hU2 = samplePhysH(uvU2);
+  float hU3 = samplePhysH(uvU3);
+  float dirCarryH = advH * 0.50 + hU2 * 0.32 + hU3 * 0.18;
+  float dirCarryWet = advWet * 0.50 + stU2.g * 0.32 + stU3.g * 0.18;
+
+  if (loadAvg <= 0.008 && maxClumpLoad <= 0.008 && smudgeAvg <= 0.004 && maxClumpSmudge <= 0.004 && srcP.a <= 0.003 && dirCarryP.a <= 0.003) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  float locStep = mix(1.8, 3.2, crushCurve);
+  vec4 locPSum = srcP * 0.36;
+  float locHSum = baseH * 0.36;
+  float locW = 0.36;
+  vec2 nOff[4] = vec2[4](
+    vec2(locStep, 0.0), vec2(-locStep, 0.0),
+    vec2(0.0, locStep), vec2(0.0, -locStep)
+  );
+  for (int nk = 0; nk < 4; nk++) {
+    vec2 nUv = clamp(v_uv + nOff[nk] * u_texel, u_uvClamp.xy, u_uvClamp.zw);
+    if (inSelWorld(u_simOrigin + nUv * 1024.0)) {
+      locPSum += texture(u_paint, nUv) * 0.16;
+      locHSum += samplePhysH(nUv) * 0.16;
+      locW += 0.16;
     }
+  }
+  vec4 localAvgP = locPSum / max(locW, 0.001);
+  float localAvgH = locHSum / max(locW, 0.001);
 
+  float existH = max(baseH, localAvgH * 0.85);
+  float loadFactor = clamp(smoothstep(0.10, 0.44, effLoad) * (0.32 + 0.68 * effLoad), 0.0, 1.0);
+  float denseFlow = clamp(u_paintSupply * u_strokeOpacity, 0.0, 1.0);
+  float viscHeightScale = clamp(0.16 + 1.20 * pow(visc, 1.02), 0.16, 1.38);
+  float domeRebound = honeyCohes * 0.42 * (1.0 - dryStage * 0.55);
+  float effShapeCrush = clamp(crushCurve * (1.0 - domeRebound), 0.0, 1.0);
+  float rawSlabH = max(0.0, u_impasto) * 5.0 * (0.45 + 0.55 * bestBump) * normCov * loadFactor * denseFlow * viscHeightScale * selA;
+  float hillDome = pow(clamp(1.0 - absPerp * absPerp, 0.0, 1.0), mix(0.72, 0.56, honeyCohes));
+  float convexProfile = mix(0.32, 1.38, hillDome);
+  float concaveProfile = mix(1.0, mix(0.20, 0.08, waterFluid), effShapeCrush);
+  float shapeProfile = mix(convexProfile, concaveProfile, effShapeCrush);
+  float sideExtrudeBoost = 1.0 + outerBermMask * crushCurve * mix(1.45, 0.65, honeyCohes);
+  float bermLipH = outerBermMask * crushCurve * u_impasto * (4.2 + 5.2 * crushCurve) * loadFactor * denseFlow * viscHeightScale;
+  float estFreshH = rawSlabH * shapeProfile + bermLipH * sideExtrudeBoost * 0.48;
+  float projH = max(existH, existH * 0.65 + estFreshH * (1.0 - dryStage * 0.55));
+
+  float shieldBias = smoothstep(0.0, 0.12, u_heightShield);
+  float sealFloor = mix(0.28, 0.06, u_heightShield);
+  float sealTop = mix(4.2, 0.72, u_heightShield) * (0.82 + 0.26 * u_surfRelief);
+  float surfExpose = (1.0 - smoothstep(sealFloor, sealTop, projH) * shieldBias) * (1.0 - honeyCohes * 0.45 * (1.0 - dryStage));
+
+  float fineGrain = sampleNoiseLut(wp * 0.55, 0);
+  float broadGrain = sampleNoiseLut(wp * 0.085, 1);
+  vec2 odCoord = vec2(dot(wp, sDir) * 0.052, dot(wp, sPerp) * 0.76);
+  float dragFibers = sampleNoiseLut(odCoord, 2);
+
+  float resistVal = (u_hasSurface == 1) ? clamp(u_surfResist, 0.0, 1.0) : 0.72;
+  float rawPaperH = (u_hasSurface == 1)
+    ? clamp(sHeight * (0.82 - 0.08 * resistVal) + (1.0 - sCavity) * 0.18 + 0.14 * u_surfRelief * (sHeight - 0.5) - sCavity * 0.18 * resistVal, 0.0, 1.0)
+    : clamp(0.24 + 0.46 * fineGrain + 0.30 * broadGrain, 0.0, 1.0);
+  float basePaperTooth = (u_hasSurface == 1)
+    ? clamp(rawPaperH * 0.76 + fineGrain * 0.16 + broadGrain * 0.08, 0.0, 1.0)
+    : rawPaperH;
+
+  float bristleNotch = (dryHairSharp - 0.46) * mix(0.06, 0.34, dryStage) + (dragFibers - 0.50) * 0.14 * dryStage;
+  float edgeBreak = smoothstep(0.66, 1.0, absPerp) * (0.08 + 0.16 * dryStage);
+  float gripRelief = clamp(basePaperTooth + bristleNotch - edgeBreak, 0.0, 1.0);
+
+  float tailLoad = max(effLoad, maxClumpLoad * 0.65);
+  float workEffort = clamp(u_pressure * 0.48 + crushCurve * 0.22 + u_paintSupply * 0.26 + srcP.a * 0.28, 0.0, 1.35);
+  float wetThresh = clamp((0.26 - workEffort * 0.44) * resistVal + waterFluid * crushCurve * centerMask * 0.24, -0.25, 0.46);
+  float dryThresh = clamp(0.34 + 0.59 * dryStage - u_pressure * 0.08, 0.26, 0.94);
+  float toothThresh = mix(wetThresh, dryThresh, pow(dryStage, 0.78));
+
+  float toothEdge = mix(0.09, 0.032, smoothstep(0.15, 0.75, dryStage));
+  float crispTooth = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, gripRelief);
+  float valleyKeepFloor = mix(0.28, 0.0, smoothstep(0.06, 0.38, dryStage));
+  float softTooth = valleyKeepFloor + (1.0 - valleyKeepFloor) * crispTooth;
+  float dryGate = max(surfExpose, dryStage * 0.90);
+  float toothInfluence = (u_hasSurface == 1)
+    ? clamp(mix(resistVal * max(0.55, u_surfToothWeight), max(resistVal, 0.85), dryStage) * dryGate, 0.0, 1.0)
+    : clamp(mix(0.22, 0.96, dryStage) * dryGate, 0.0, 1.0);
+  float toothCatch = mix(1.0, softTooth, toothInfluence);
+  float dryMinFloor = mix(0.04, 0.0, dryStage);
+  toothCatch = clamp(mix(toothCatch, 1.0, crushCurve * (1.0 - dryStage) * (1.0 - surfExpose * 0.55) * 0.45), dryMinFloor, 1.0);
+
+  vec3 brushCol = u_tubeColorFallback();
+  if (clumpColW > 0.0005) {
+    float invCcw = 1.0 / clumpColW;
+    brushCol = (u_physicalMix == 1) ? mixboxFromAccum(clumpColWAccum, clumpColRAccum, invCcw) : clamp(clumpColRAccum * invCcw, 0.0, 1.0);
+  }
+  if (u_hasSurface == 1) {
+    float surfTone = (sHeight - 0.5) * u_surfRelief * surfExpose * (10.0 / 255.0);
+    brushCol = clamp(brushCol + vec3(surfTone), 0.0, 1.0);
+  }
+
+  float loadAlphaGate = smoothstep(0.008, 0.024, tailLoad);
+  float dryScumbleAlpha = mix(1.0, 0.28 + 0.72 * smoothstep(0.012, 0.16, tailLoad), dryStage);
+  float hairOpacityMod = mix(mix(0.88, 1.0, hairAvg), 0.78 + 0.22 * dryHairSharp, dryStage);
+  float flowRate = (u_paintSupply <= 0.001 ? 0.0 : clamp(0.05 + 0.95 * pow(u_paintSupply, 1.1), 0.0, 1.0)) * selA;
+  float centerPushThin = waterFluid * crushCurve * centerMask * (0.26 + 0.22 * u_pressure) * (1.0 - dryStage * 0.65);
+  float rimPoolBoost = waterFluid * crushCurve * smoothstep(0.42, 0.92, absPerp) * 0.18;
+  float viscCoatMod = clamp((1.0 - centerPushThin) + rimPoolBoost, 0.38, 1.15);
+
+  float fullRaw = clamp(normCov * viscCoatMod, 0.0, 1.0) * hairOpacityMod * toothCatch * dryScumbleAlpha * loadAlphaGate;
+  float fullStep = isSameWake
+    ? clamp(fullRaw * max(mix(0.45, 0.72, dryStage), wakeUpdateW / max(0.01, normCov)), 0.0, 1.0)
+    : clamp(fullRaw, 0.0, 1.0);
+  float opacCeil = clamp(u_strokeOpacity, 0.0, 0.995);
+  float glazeStep;
+  if (!isSameWake) {
+    glazeStep = clamp(opacCeil * flowRate * fullRaw, 0.0, 1.0);
+  } else {
+    float ds = clamp(u_safeDist / max(3.5, u_radius * 1.15), 0.004, 0.65);
+    float wakeW = mix(0.45, 1.0, clamp(wakeUpdateW / max(0.01, normCov), 0.0, 1.0));
+    float rateK = -log(max(0.005, 1.0 - opacCeil * flowRate));
+    float glazeShape = clamp(normCov * viscCoatMod * mix(1.0, hairOpacityMod * toothCatch, mix(0.30, 0.92, dryStage)) * dryScumbleAlpha * loadAlphaGate, 0.0, 1.0);
+    glazeStep = clamp((1.0 - exp(-rateK * ds * wakeW)) * glazeShape, 0.0, 1.0);
+  }
+  float freshAlpha = mix(glazeStep, clamp(fullStep * flowRate, 0.0, 1.0), smoothstep(0.85, 0.995, u_strokeOpacity));
+
+  float bareCanvasCarry = 1.0 - smoothstep(0.06, 0.55, srcP.a);
+  float dryCarryTarget = max(smudgeAvg, maxClumpSmudge * 0.45) * rawBodyCov * (0.35 + 0.65 * dryHairSharp) * toothCatch * dryStage * bareCanvasCarry * selA;
+  vec4 smudgeEffP = (dirCarryP.a > 0.012) ? dirCarryP : localAvgP;
+  float smudgeAvail = smoothstep(0.008, 0.08, max(dirCarryP.a, localAvgP.a));
+  float dryFiberRake = mix(1.0, clamp(dryHairSharp * 1.25 * (0.32 + 0.68 * toothCatch), 0.0, 1.0), dryStage);
+  float visMove = mix(0.24 + 0.56 * (1.0 - visc) + 0.24 * u_pickupRatio, 0.58 + 0.42 * u_pickupRatio, dryStage);
+  float smudgeMoveW = clamp(
+    max(wakeUpdateW, physWakeW * (0.35 + 0.65 * max(u_pressure, crushCurve * 0.85))) * dryFiberRake * visMove * smudgeAvail * selA,
+    0.0,
+    0.86
+  );
+
+  vec4 basePremul = srcP;
+  float srcColTrust = smoothstep(0.012, 0.055, srcP.a);
+  float dragColTrust = smoothstep(0.012, 0.055, smudgeEffP.a);
+  vec3 safeDragCol = smudgeEffP.a > 0.006 ? clamp(smudgeEffP.rgb / smudgeEffP.a, 0.0, 1.0) : brushCol;
+  vec3 dragCol = mix(brushCol, safeDragCol, dragColTrust);
+
+  if ((smudgeAvail > 0.002 && smudgeEffP.a > 0.006 && smudgeMoveW > 0.001) || dryCarryTarget > 0.004) {
     if (u_alphaLock == 1) {
-      float lockA = srcP.a;
-      vec3 cOut = finalP.a > 0.002 ? clamp(finalP.rgb / finalP.a, 0.0, 1.0) : vec3(0.0);
-      finalP = lockA > 0.002 ? vec4(cOut * lockA, lockA) : vec4(0.0);
-    }
-
-    // Heightfield Geometry & Mass-Conserving Spread:
-    // Fresh impasto relief ONLY applies while brush holds paint mass; at <= 10% (8% dirty ghost tail), mass is 0!
-    float furrowViscMod = mix(0.45, 1.0, smoothstep(0.0, 0.55, visc)) * (1.0 - honeyCohes * 0.52 * (1.0 - dryStage));
-    float freshMicroTex = (hairAvg - 0.85) * u_impasto * (0.85 + 3.0 * effShapeCrush) * u_furrowDepth * loadFactor * denseFlow * viscHeightScale * furrowViscMod;
-
-    float toothRelief = (u_hasSurface == 1) ? mix(1.0, 0.72 + 0.56 * sHeight, clamp(u_surfRelief * surfExpose, 0.0, 1.0)) : 1.0;
-    float baseSlabH = rawSlabH * toothRelief * mix(1.0, toothCatch, dryStage * 0.85);
-    float freshSlabTarget = max(0.0, baseSlabH * shapeProfile + bermLipH * sideExtrudeBoost * 0.48 + freshMicroTex * mix(1.0, toothCatch, dryStage * 0.85));
-
-    float dragH = mix(advH, dirCarryH, 0.45);
-    float maxExistH = max(baseH, max(dragH, max(localAvgH, clumpZCarry)));
-    float advectedH = mix(baseH, dragH, clamp(smudgeMoveW * 0.72, 0.0, 0.78));
-    if (dryCarryTarget > 0.002 && clumpZCarry > 0.002) {
-      float carryTargetH = clumpZCarry * clamp(finalP.a / max(max(smudgeAvg, dryCarryTarget), 0.18), 0.0, 1.0);
-      float carryPullW = clamp(dryCarryTarget * 0.78 * dryStage, 0.0, 0.68);
-      advectedH = mix(advectedH, max(advectedH, carryTargetH), carryPullW);
-    }
-    float crushDrop = crushCurve * centerMask * (0.08 + 0.40 * u_pressure) * physWakeW * mix(1.0, 0.35, honeyCohes);
-    float crushedCenterH = advectedH * (1.0 - clamp(crushDrop, 0.0, mix(0.62, 0.80, waterFluid)));
-    float displacedPool = advectedH * crushCurve * (0.12 + 0.24 * u_pressure) * mix(1.0, 0.45, honeyCohes);
-    float bermLift = outerBermMask * physWakeW * displacedPool * mix(0.52, 0.24, waterFluid);
-    float pushedH = min(maxExistH, crushedCenterH + bermLift);
-    float dryFurrowDepth = clamp(u_furrowDepth * 0.44 + crushCurve * 0.14, 0.04, 0.42);
-    float furrowFactor = 1.0 - (1.0 - clamp(hairAvg, 0.25, 1.0)) * dryFurrowDepth * physWakeW * dryStage;
-    float emptyConservedH = clamp(pushedH * furrowFactor, 0.0, maxExistH);
-
-    float carriedHeightCap = max(0.14, clumpZCarry * 0.85);
-    float contamSuppressOnThick = mix(1.0, 1.0 - smoothstep(0.08, 0.85, existH), contamAvg * 0.88);
-    float effFreshSlabTarget = mix(freshSlabTarget, min(freshSlabTarget, carriedHeightCap) * contamSuppressOnThick, contamAvg);
-
-    float nextH;
-    if (!isSameWake) {
-      nextH = max(0.0, emptyConservedH + effFreshSlabTarget);
+      if (srcP.a > 0.002) {
+        vec3 safeSrcCol = clamp(srcP.rgb / srcP.a, 0.0, 1.0);
+        vec3 curCol = mix(dragCol, safeSrcCol, srcColTrust);
+        float cMix = smudgeMoveW * clamp(smudgeEffP.a / max(srcP.a * 1.15 + smudgeEffP.a, 0.001), 0.08, 0.80);
+        vec3 mCol = (cMix > 0.001) ? mixPaintCol(curCol, dragCol, cMix, u_physicalMix) : curCol;
+        if (dryCarryTarget > 0.004 && clumpColW > 0.0005) {
+          mCol = mixPaintCol(mCol, brushCol, clamp(dryCarryTarget * 0.55, 0.0, 0.65), u_physicalMix);
+        }
+        basePremul = vec4(clamp(mCol, 0.0, 1.0) * srcP.a, srcP.a);
+      }
     } else {
-      vec2 stepS1 = sDir * (1.5 * u_texel);
-      vec2 stepS2 = sDir * (3.0 * u_texel);
-      float hL1 = texture(u_state, clamp(v_uv - stepS1, u_uvClamp.xy, u_uvClamp.zw)).r;
-      float hR1 = texture(u_state, clamp(v_uv + stepS1, u_uvClamp.xy, u_uvClamp.zw)).r;
-      float hL2 = texture(u_state, clamp(v_uv - stepS2, u_uvClamp.xy, u_uvClamp.zw)).r;
-      float hR2 = texture(u_state, clamp(v_uv + stepS2, u_uvClamp.xy, u_uvClamp.zw)).r;
-      float smoothLongH = srcS.r * 0.36 + (hL1 + hR1) * 0.22 + (hL2 + hR2) * 0.10;
-      float wakeConservedH = mix(smoothLongH, emptyConservedH, clamp(physWakeW * 0.68 + 0.16, 0.0, 0.82));
-      float slabMixW = clamp(wakeUpdateW * 0.72, 0.0, 1.0);
-      float loadedH = mix(smoothLongH, max(wakeConservedH, effFreshSlabTarget), slabMixW);
-      nextH = mix(wakeConservedH, loadedH, smoothstep(0.01, 0.12, loadFactor));
-      if (honeyCohes > 0.01 || waterFluid > 0.01) {
-        vec2 stepP1 = sPerp * (1.6 * u_texel);
-        float hP1 = texture(u_state, clamp(v_uv + stepP1, u_uvClamp.xy, u_uvClamp.zw)).r;
-        float hM1 = texture(u_state, clamp(v_uv - stepP1, u_uvClamp.xy, u_uvClamp.zw)).r;
-        float smoothAcrossH = (hP1 + hM1) * 0.5;
-        float interiorGate = smoothstep(0.28, 0.72, rawBodyCov);
-        if (honeyCohes > 0.01) {
-          nextH = mix(nextH, max(nextH * 0.94, smoothAcrossH), honeyCohes * 0.36 * interiorGate);
-        }
-        if (waterFluid > 0.01) {
-          nextH = mix(nextH, min(nextH, smoothAcrossH * 0.88), waterFluid * 0.30 * interiorGate);
-        }
+      float pressScale = mix(0.98, 0.86 + 0.14 * u_pressure, dryStage);
+      float dragToothGate = mix(1.0, toothCatch, clamp(surfExpose * toothInfluence * (0.45 + 0.55 * bareCanvasCarry), 0.0, 0.92));
+      float targetDragA = dirCarryP.a * pressScale * dragToothGate;
+      float avgToothA = localAvgP.a * mix(0.98, 0.78 * dragToothGate, bareCanvasCarry * clamp(surfExpose * toothInfluence, 0.0, 1.0));
+      float depositTarget = max(max(targetDragA, avgToothA), dryCarryTarget);
+      float outBaseA = srcP.a;
+      if (srcP.a < depositTarget) {
+        float pullRate = max(smudgeMoveW * 0.78, dryCarryTarget * (0.42 + 0.45 * u_pressure));
+        outBaseA = mix(srcP.a, depositTarget, clamp(pullRate, 0.0, 0.88));
+      } else {
+        float zCoverFloor = smoothstep(0.015, 0.22, existH);
+        float conservEqA = max(max(localAvgP.a, dirCarryP.a), zCoverFloor);
+        float thinWipe = (1.0 - zCoverFloor * (1.0 - waterFluid * 0.45)) * clamp(crushCurve * u_pressure * mix(0.12, 0.34, waterFluid) * (1.0 - honeyCohes * 0.75), 0.0, 0.34);
+        float eqA = clamp(conservEqA * (1.0 - thinWipe), 0.0, 1.0);
+        outBaseA = (srcP.a > eqA)
+          ? mix(srcP.a, eqA, clamp(smudgeMoveW * mix(0.22, 0.48, waterFluid), 0.0, 0.48))
+          : srcP.a;
+      }
+      vec3 safeSrcCol = srcP.a > 0.006 ? clamp(srcP.rgb / srcP.a, 0.0, 1.0) : dragCol;
+      vec3 curCol = mix(dragCol, safeSrcCol, srcColTrust);
+      float cMix = srcP.a > 0.006
+        ? (smudgeMoveW * clamp(smudgeEffP.a / max(srcP.a * 1.15 + smudgeEffP.a, 0.001), 0.08, 0.80))
+        : 1.0;
+      vec3 mCol = (cMix > 0.001) ? mixPaintCol(curCol, dragCol, cMix, u_physicalMix) : curCol;
+      if (dryCarryTarget > 0.004 && clumpColW > 0.0005) {
+        float carryBlend = clamp((dryCarryTarget / max(outBaseA, 0.015)) * (0.45 + 0.40 * u_pickupRatio), 0.0, 0.78);
+        mCol = mixPaintCol(mCol, brushCol, carryBlend, u_physicalMix);
+      }
+      basePremul = vec4(clamp(mCol, 0.0, 1.0) * outBaseA, outBaseA);
+    }
+  }
+
+  vec4 finalP;
+  if (freshAlpha <= 0.00015) {
+    finalP = basePremul;
+  } else if (basePremul.a <= 0.0005) {
+    finalP = vec4(brushCol * freshAlpha, freshAlpha);
+  } else {
+    float outA = clamp(freshAlpha + basePremul.a * (1.0 - freshAlpha * (0.85 + 0.14 * u_viscosity)), 0.0, 1.0);
+    float stirShield = smoothstep(0.25, 0.92, basePremul.a);
+    float depositMix = clamp((freshAlpha / max(0.001, outA)) * mix(1.0, mix(1.0, 0.58, u_pickupRatio * 0.55), stirShield), 0.0, 1.0);
+    vec3 rawBaseCol = clamp(basePremul.rgb / basePremul.a, 0.0, 1.0);
+    vec3 baseCol = mix(brushCol, rawBaseCol, smoothstep(0.008, 0.04, basePremul.a));
+    vec3 mixedCol = mixPaintCol(baseCol, brushCol, depositMix, u_physicalMix);
+    finalP = vec4(clamp(mixedCol * outA, 0.0, outA), outA);
+  }
+
+  if (u_alphaLock == 1) {
+    float lockA = srcP.a;
+    vec3 cOut = finalP.a > 0.002 ? clamp(finalP.rgb / finalP.a, 0.0, 1.0) : vec3(0.0);
+    finalP = lockA > 0.002 ? vec4(cOut * lockA, lockA) : vec4(0.0);
+  }
+
+  float furrowViscMod = mix(0.45, 1.0, smoothstep(0.0, 0.55, visc)) * (1.0 - honeyCohes * 0.52 * (1.0 - dryStage));
+  float freshMicroTex = (hairAvg - 0.85) * u_impasto * (0.85 + 3.0 * effShapeCrush) * u_furrowDepth * loadFactor * denseFlow * viscHeightScale * furrowViscMod;
+
+  float toothRelief = (u_hasSurface == 1) ? mix(1.0, 0.72 + 0.56 * sHeight, clamp(u_surfRelief * surfExpose, 0.0, 1.0)) : 1.0;
+  float baseSlabH = rawSlabH * toothRelief * mix(1.0, toothCatch, dryStage * 0.85);
+  float freshSlabTarget = max(0.0, baseSlabH * shapeProfile + bermLipH * sideExtrudeBoost * 0.48 + freshMicroTex * mix(1.0, toothCatch, dryStage * 0.85));
+
+  float dragH = mix(advH, dirCarryH, 0.45);
+  float maxExistH = max(baseH, max(dragH, max(localAvgH, clumpZCarry)));
+  float advectedH = mix(baseH, dragH, clamp(smudgeMoveW * 0.72, 0.0, 0.78));
+  if (dryCarryTarget > 0.002 && clumpZCarry > 0.002) {
+    float carryTargetH = clumpZCarry * clamp(finalP.a / max(max(smudgeAvg, dryCarryTarget), 0.18), 0.0, 1.0);
+    float carryPullW = clamp(dryCarryTarget * 0.78 * dryStage, 0.0, 0.68);
+    advectedH = mix(advectedH, max(advectedH, carryTargetH), carryPullW);
+  }
+  float crushDrop = crushCurve * centerMask * (0.08 + 0.40 * u_pressure) * physWakeW * mix(1.0, 0.35, honeyCohes);
+  float crushedCenterH = advectedH * (1.0 - clamp(crushDrop, 0.0, mix(0.62, 0.80, waterFluid)));
+  float displacedPool = advectedH * crushCurve * (0.12 + 0.24 * u_pressure) * mix(1.0, 0.45, honeyCohes);
+  float bermLift = outerBermMask * physWakeW * displacedPool * mix(0.52, 0.24, waterFluid);
+  float pushedH = min(maxExistH, crushedCenterH + bermLift);
+  float dryFurrowDepth = clamp(u_furrowDepth * 0.44 + crushCurve * 0.14, 0.04, 0.42);
+  float furrowFactor = 1.0 - (1.0 - clamp(hairAvg, 0.25, 1.0)) * dryFurrowDepth * physWakeW * dryStage;
+  float emptyConservedH = clamp(pushedH * furrowFactor, 0.0, maxExistH);
+
+  float carriedHeightCap = max(0.14, clumpZCarry * 0.85);
+  float contamSuppressOnThick = mix(1.0, 1.0 - smoothstep(0.08, 0.85, existH), contamAvg * 0.88);
+  float effFreshSlabTarget = mix(freshSlabTarget, min(freshSlabTarget, carriedHeightCap) * contamSuppressOnThick, contamAvg);
+
+  float nextH;
+  if (!isSameWake) {
+    nextH = max(0.0, emptyConservedH + effFreshSlabTarget);
+  } else {
+    vec2 stepS1 = sDir * (1.5 * u_texel);
+    vec2 stepS2 = sDir * (3.0 * u_texel);
+    float hL1 = texture(u_state, clamp(v_uv - stepS1, u_uvClamp.xy, u_uvClamp.zw)).r;
+    float hR1 = texture(u_state, clamp(v_uv + stepS1, u_uvClamp.xy, u_uvClamp.zw)).r;
+    float hL2 = texture(u_state, clamp(v_uv - stepS2, u_uvClamp.xy, u_uvClamp.zw)).r;
+    float hR2 = texture(u_state, clamp(v_uv + stepS2, u_uvClamp.xy, u_uvClamp.zw)).r;
+    float smoothLongH = srcS.r * 0.36 + (hL1 + hR1) * 0.22 + (hL2 + hR2) * 0.10;
+    float wakeConservedH = mix(smoothLongH, emptyConservedH, clamp(physWakeW * 0.68 + 0.16, 0.0, 0.82));
+    float slabMixW = clamp(wakeUpdateW * 0.72, 0.0, 1.0);
+    float loadedH = mix(smoothLongH, max(wakeConservedH, effFreshSlabTarget), slabMixW);
+    nextH = mix(wakeConservedH, loadedH, smoothstep(0.01, 0.12, loadFactor));
+    if (honeyCohes > 0.01 || waterFluid > 0.01) {
+      vec2 stepP1 = sPerp * (1.6 * u_texel);
+      float hP1 = texture(u_state, clamp(v_uv + stepP1, u_uvClamp.xy, u_uvClamp.zw)).r;
+      float hM1 = texture(u_state, clamp(v_uv - stepP1, u_uvClamp.xy, u_uvClamp.zw)).r;
+      float smoothAcrossH = (hP1 + hM1) * 0.5;
+      float interiorGate = smoothstep(0.28, 0.72, rawBodyCov);
+      if (honeyCohes > 0.01) {
+        nextH = mix(nextH, max(nextH * 0.94, smoothAcrossH), honeyCohes * 0.36 * interiorGate);
+      }
+      if (waterFluid > 0.01) {
+        nextH = mix(nextH, min(nextH, smoothAcrossH * 0.88), waterFluid * 0.30 * interiorGate);
       }
     }
-    if (finalP.a <= 0.002) nextH = 0.0;
+  }
+  if (finalP.a <= 0.002) nextH = 0.0;
 
-    // Gate specular gloss strictly to genuinely loaded paint; empty/drying bristles progressively dry scuffed paint
-    float freshWetLoad = smoothstep(0.45, 0.85, loadAvg);
-    float freshWet = normCov * freshWetLoad * loadFactor * smoothstep(0.05, 0.30, u_impasto) * denseFlow * toothCatch * selA;
-    freshWet = clamp(freshWet * mix(0.68, 1.24, visc), 0.0, 1.0);
-    float baseWet = mix(srcS.g, dirCarryWet * mix(0.92, 0.16, dryStage), clamp(smudgeMoveW * 1.15, 0.0, 1.0));
-    float wipeDry = clamp(dryStage * physWakeW * (0.45 + 0.55 * max(u_pressure, crushCurve)), 0.0, 0.94);
-    float scuffedWet = baseWet * (1.0 - wipeDry);
-    float wetBlend = finalP.a > 0.002 ? clamp(max(scuffedWet, freshWet), 0.0, 1.0) : 0.0;
-    float reserveWakeSpan = max(u_radius * 1.9, 26.0);
-    float preReserve = (srcS.b < -50000.0 || ((u_prevDistTotal > reserveWakeSpan) && (u_prevDistTotal >= srcS.b) && ((u_prevDistTotal - srcS.b) > reserveWakeSpan)))
-      ? max(0.0, srcS.r)
-      : max(0.0, srcS.a);
-    float outReserve = (contamAvg < 0.35 && freshAlpha > 0.20 && nextH >= srcS.r - 0.05)
-      ? 0.0
-      : clamp(min(preReserve, nextH), 0.0, ${MAX_HEIGHT.toFixed(1)});
-    outPaint = finalP;
-    outState = vec4(clamp(nextH, 0.0, ${MAX_HEIGHT.toFixed(1)}), wetBlend, u_prevDistTotal, outReserve);
+  float freshWetLoad = smoothstep(0.45, 0.85, loadAvg);
+  float freshWet = normCov * freshWetLoad * loadFactor * smoothstep(0.05, 0.30, u_impasto) * denseFlow * toothCatch * selA;
+  freshWet = clamp(freshWet * mix(0.68, 1.24, visc), 0.0, 1.0);
+  float baseWet = mix(srcS.g, dirCarryWet * mix(0.92, 0.16, dryStage), clamp(smudgeMoveW * 1.15, 0.0, 1.0));
+  float wipeDry = clamp(dryStage * physWakeW * (0.45 + 0.55 * max(u_pressure, crushCurve)), 0.0, 0.94);
+  float scuffedWet = baseWet * (1.0 - wipeDry);
+  float wetBlend = finalP.a > 0.002 ? clamp(max(scuffedWet, freshWet), 0.0, 1.0) : 0.0;
+  float reserveWakeSpan = max(u_radius * 1.9, 26.0);
+  float preReserve = (srcS.b < -50000.0 || ((u_prevDistTotal > reserveWakeSpan) && (u_prevDistTotal >= srcS.b) && ((u_prevDistTotal - srcS.b) > reserveWakeSpan)))
+    ? max(0.0, srcS.r)
+    : max(0.0, srcS.a);
+  float outReserve = (contamAvg < 0.35 && freshAlpha > 0.20 && nextH >= srcS.r - 0.05)
+    ? 0.0
+    : clamp(min(preReserve, nextH), 0.0, ${MAX_HEIGHT.toFixed(1)});
+  outPaint = finalP;
+  outState = vec4(clamp(nextH, 0.0, ${MAX_HEIGHT.toFixed(1)}), wetBlend, u_prevDistTotal, outReserve);
+}
+`;
+
+// Mode 1: Dedicated Spatula / Palette Knife Shader (uses pre-reduced u_knifeGlobal + spatial distance pre-cull)
+const OIL_DEPOSIT_SPATULA_FS = `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+in vec2 v_uv;
+
+uniform sampler2D u_paint;
+uniform sampler2D u_state;
+uniform sampler2D u_tip;
+uniform sampler2D u_clumpTex;
+uniform sampler2D u_reservoir;
+uniform sampler2D u_knifeGlobal;
+uniform sampler2DArray u_surfaceMap;
+uniform sampler2D u_workSurf;
+uniform sampler2D u_selMask;
+uniform sampler2D u_noiseLut;
+
+uniform vec2 u_simOrigin;
+uniform vec2 u_texel;
+uniform vec4 u_uvClamp;
+uniform vec4 u_tipUvBounds;
+uniform vec2 u_from;
+uniform vec2 u_to;
+uniform vec2 u_dir;
+uniform vec2 u_prevDir;
+uniform float u_safeDist;
+uniform float u_prevDistTotal;
+uniform float u_radius;
+uniform float u_coarseReachR;
+uniform float u_rotCos;
+uniform float u_rotSin;
+
+uniform int u_clumpCount;
+uniform float u_impasto;
+uniform float u_viscosity;
+uniform float u_pickupRatio;
+uniform float u_pressure;
+uniform float u_pressureCrush;
+uniform float u_strokeOpacity;
+uniform float u_paintSupply;
+uniform float u_surfToothWeight;
+uniform float u_heightShield;
+uniform int u_stackHeight;
+uniform int u_alphaLock;
+uniform int u_physicalMix;
+
+uniform int u_hasSurface;
+uniform int u_useBakedSurf;
+uniform float u_surfaceInvScale;
+uniform float u_surfaceBiomeMix;
+uniform float u_surfaceAllowRotate;
+uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
+uniform float u_surfResist;
+uniform float u_surfRelief;
+
+uniform int u_hasSelMask;
+uniform vec4 u_selMaskRect;
+uniform int u_nSteps;
+
+${GLSL_RYB_MIX}
+${GLSL_SURFACE_BIOME_SAMPLER}
+${OIL_DEPOSIT_HELPERS_COMMON}
+${OIL_DEPOSIT_NOISE_HELPERS}
+
+layout(location = 0) out vec4 outPaint;
+layout(location = 1) out vec4 outState;
+
+void main() {
+  vec4 srcP = texture(u_paint, v_uv);
+  vec4 srcS = texture(u_state, v_uv);
+
+  vec2 wp = u_simOrigin + gl_FragCoord.xy;
+  float selA = selMaskAlpha(wp);
+  if (selA <= 0.004) {
+    outPaint = srcP;
+    outState = srcS;
     return;
   }
 
-  // =========================================================================
-  // MODE 1 (SPATULA / PALETTE KNIFE) & MODE 3 (SCRAPER) — Mass-Conserving Blade
-  // =========================================================================
-  if (u_mode == 3) {
-    if (maxTipA <= 0.01) {
-      outPaint = srcP;
-      outState = srcS;
-      return;
-    }
-    // MODE 3: PAINT SCRAPER / IMPASTO CARVER
-    float sHeight = (u_hasSurface == 1)
-      ? querySurfaceMap(wp).r
-      : 0.5;
-    float crush = pow(u_pressure, 1.15) * (0.45 + 0.55 * u_pressureCrush);
-    float poreStay = (u_hasSurface == 1) ? clamp((1.0 - sHeight) * (1.0 - crush) * 0.65, 0.0, 0.60) : 0.0;
-    float scrapePow = clamp(maxBladeVert * (0.40 + 0.60 * u_pressure) * u_strokeOpacity * (u_paintSupply <= 0.001 ? 0.0 : (0.15 + 0.85 * u_paintSupply)) * (1.0 - poreStay) * selA, 0.0, 1.0);
-    float nextH = max(0.0, srcS.r * (1.0 - scrapePow * 0.92));
-    float nextA = max(0.0, srcP.a * (1.0 - scrapePow * (0.55 + 0.45 * crush)));
-    if (u_alphaLock == 1) nextA = srcP.a;
-    float nextDistTag = scrapePow > 0.01 ? max(srcS.b, u_prevDistTotal) : srcS.b;
-    if (nextA <= 0.002) {
-      outPaint = vec4(0.0);
-      outState = vec4(0.0, 0.0, nextDistTag, 0.0);
-    } else {
-      vec3 baseCol = srcP.a > 0.002 ? clamp(srcP.rgb / srcP.a, 0.0, 1.0) : vec3(0.0);
-      outPaint = vec4(baseCol * nextA, nextA);
-      outState = vec4(nextH, srcS.g * (1.0 - scrapePow * 0.5), nextDistTag, srcS.a);
-    }
+  vec2 ap = wp - u_from;
+  float proj = dot(ap, u_dir);
+  float tSeg = clamp(proj / u_safeDist, 0.0, 1.0);
+  vec2 closestSeg = u_from + u_dir * (u_safeDist * tSeg);
+  vec2 segRVec = wp - closestSeg;
+  float d2 = dot(segRVec, segRVec);
+
+  if (d2 >= u_coarseReachR * u_coarseReachR) {
+    outPaint = srcP;
+    outState = srcS;
     return;
   }
 
-  // MODE 1: RIGID RELATIVE AUTO-HOVER PALETTE KNIFE (EVEN Z-HEIGHT DISTRIBUTION + EXCESS SQUEEZE)
-  // Auto-hover reads precomputed localMaxZ from OIL_PICKUP_FS row 1 (.a) to avoid 33 redundant texture fetches per fragment.
+  vec2 sDir = mix(u_prevDir, u_dir, tSeg);
+  float sdLen = length(sDir);
+  sDir = sdLen > 0.0001 ? (sDir / sdLen) : u_dir;
+  vec2 sPerp = vec2(-sDir.y, sDir.x);
+
+  float visc = clamp(u_viscosity, 0.0, 1.0);
+  float invR = 1.0 / max(2.0, u_radius);
+  float sMin = max(0.0, proj - u_radius * 1.12);
+  float sMax = min(u_safeDist, proj + u_radius * 1.12);
+  float sSpan = max(0.0, sMax - sMin);
+  int nSteps = max(1, u_nSteps);
+  float effTipStepPx = max(0.42, u_radius * 0.014);
+  int localSteps = min(nSteps, max(1, int(ceil(sSpan / effTipStepPx))));
+  float sStep = sSpan / float(localSteps);
+
+  vec2 dtx0 = wp - (u_from + u_dir * sMin);
+  vec2 uv0 = vec2(
+    ((dtx0.x * u_rotCos - dtx0.y * u_rotSin) * invR + 1.0) * 0.5,
+    ((dtx0.x * u_rotSin + dtx0.y * u_rotCos) * invR + 1.0) * 0.5
+  );
+  vec2 stepUv = vec2(
+    -(u_dir.x * u_rotCos - u_dir.y * u_rotSin) * invR * 0.5 * sStep,
+    -(u_dir.x * u_rotSin + u_dir.y * u_rotCos) * invR * 0.5 * sStep
+  );
+
+  vec2 uvEnd = uv0 + stepUv * float(localSteps);
+  vec2 uvSeg = vec2(
+    ((segRVec.x * u_rotCos - segRVec.y * u_rotSin) * invR + 1.0) * 0.5,
+    ((segRVec.x * u_rotSin + segRVec.y * u_rotCos) * invR + 1.0) * 0.5
+  );
+  vec2 uvBoxMin = min(uvSeg, min(uv0, uvEnd));
+  vec2 uvBoxMax = max(uvSeg, max(uv0, uvEnd));
+  float uvSpanPad = 10.5 * 0.5 * invR;
+  if (uvBoxMax.x < u_tipUvBounds.x - uvSpanPad || uvBoxMin.x > u_tipUvBounds.z + uvSpanPad ||
+      uvBoxMax.y < u_tipUvBounds.y - uvSpanPad || uvBoxMin.y > u_tipUvBounds.w + uvSpanPad) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  float maxTipA = 0.0;
+  float alphaSum = 0.0;
+  vec2 uvAccum = vec2(0.0);
+  vec2 curUv = uv0;
+
+  for (int k = 0; k <= 30; k++) {
+    if (k > localSteps) break;
+    if (curUv.x >= 0.0 && curUv.x <= 1.0 && curUv.y >= 0.0 && curUv.y <= 1.0) {
+      float ta = texture(u_tip, curUv).r;
+      if (ta > 0.015) {
+        uvAccum += curUv * ta;
+        alphaSum += ta;
+        maxTipA = max(maxTipA, ta);
+      }
+    }
+    curUv += stepUv;
+  }
+  vec2 bestTipUv = alphaSum > 0.001 ? (uvAccum / alphaSum) : vec2(0.5);
+
+  float wakeWindow = max(u_radius * 2.4, 28.0);
+  bool isSameWake = (u_prevDistTotal > 0.001) && (srcS.b >= 0.0) && ((u_prevDistTotal - srcS.b) <= wakeWindow);
+  if (isSameWake && maxTipA > 0.005) {
+    vec2 dirUvDelta = vec2(
+      (sDir.x * u_rotCos - sDir.y * u_rotSin),
+      (sDir.x * u_rotSin + sDir.y * u_rotCos)
+    ) * 0.085;
+    float aLong1 = texture(u_tip, clamp(bestTipUv + dirUvDelta, 0.0, 1.0)).r;
+    float aLong2 = texture(u_tip, clamp(bestTipUv - dirUvDelta, 0.0, 1.0)).r;
+    float aLong3 = texture(u_tip, clamp(bestTipUv + dirUvDelta * 2.0, 0.0, 1.0)).r;
+    float aLong4 = texture(u_tip, clamp(bestTipUv - dirUvDelta * 2.0, 0.0, 1.0)).r;
+    float smoothBridge = max(maxTipA, max(max(aLong1, aLong2), max(aLong3, aLong4) * 0.90));
+    maxTipA = mix(maxTipA, smoothBridge, 0.82);
+  }
+
+  float absPerp = abs(dot(segRVec, sPerp)) * invR;
   float localMaxZ = (u_stackHeight == 1) ? texelFetch(u_reservoir, ivec2(0, 1), 0).a : 0.0;
   float bladeCov = smoothstep(0.16, 0.48, maxTipA);
   float bladeMove = smoothstep(0.01, 0.14, u_safeDist);
@@ -1624,16 +1776,24 @@ void main() {
     return;
   }
 
+  vec4 kg0 = texelFetch(u_knifeGlobal, ivec2(0, 0), 0);
+  vec4 kg1 = texelFetch(u_knifeGlobal, ivec2(0, 1), 0);
+  float globalMass = kg0.x;
+  float bladeZCarry = kg0.y;
+  float sqCutExcess = kg0.z;
+  float globalColW = kg0.w;
+  vec3 globalCol = kg1.rgb;
+  float globalAlpha = kg1.a;
+
   float localKernSq = max(12.0, u_radius * u_radius * 0.048);
 
   // Lateral Excess Squeeze ONLY outside the active knife shape when plowing thick impasto or overfull crush
   if (bladeCov <= 0.005) {
-    if (bladeMove <= 0.01 || engageW <= 0.01) {
+    if (bladeMove <= 0.01 || engageW <= 0.01 || globalColW <= 0.0001) {
       outPaint = srcP;
       outState = srcS;
       return;
     }
-    // Probe perpendicular alignment before scanning reservoir slots
     float segRLen = length(segRVec);
     float latAlign = segRLen > 0.001 ? abs(dot(segRVec, sPerp)) / segRLen : 0.0;
     float latGate = smoothstep(0.28, 0.65, latAlign);
@@ -1643,57 +1803,13 @@ void main() {
       return;
     }
 
-    float sqGlobalVolSum = 0.0;
-    float sqGlobalExSum = 0.0;
-    float sqGlobalCnt = 0.0;
-    float sqGlobalValidW = 0.0;
-    float sqLocalVolAccum = 0.0;
-    float sqLocalWAccum = 0.0;
-    float sqLocalValidW = 0.0;
-
-    for (int i = 0; i < ${MAX_CLUMPS}; i++) {
-      if (i >= u_clumpCount) break;
-      vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
-      vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
-      vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
-      float slotVol = clamp(slotRes.a, 0.0, 1.0);
-      float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
-      bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
-      float effSlotVol = slotValid ? slotVol : 0.0;
-      sqGlobalVolSum += effSlotVol;
-      sqGlobalExSum += slotValid ? clamp(slotZ.g, 0.0, 1.0) : 0.0;
-      sqGlobalCnt += 1.0;
-      if (slotValid) sqGlobalValidW += effSlotVol;
-
-      vec2 dVec = wp - sp;
-      float d2 = dot(dVec, dVec);
-      if (d2 < localKernSq * 5.3) {
-        float bw = exp(-d2 / localKernSq);
-        if (bw > 0.005) {
-          if (slotValid) sqLocalValidW += bw * effSlotVol;
-          sqLocalVolAccum += effSlotVol * bw;
-          sqLocalWAccum += bw;
-        }
-      }
-    }
-
-    float sqGlobalMass = sqGlobalCnt > 0.5 ? clamp(sqGlobalVolSum / sqGlobalCnt, 0.0, 1.0) : 0.0;
-    float sqLocalMass = sqLocalWAccum > 0.01 ? clamp(sqLocalVolAccum / sqLocalWAccum, 0.0, 1.0) : sqGlobalMass;
-    float sqBladeMass = (sqLocalWAccum > 0.01 && sqLocalValidW > 0.0001)
-      ? mix(sqLocalMass, sqGlobalMass, 0.14)
-      : ((sqGlobalValidW > 0.0001) ? sqGlobalMass * 0.25 : 0.0);
-    float sqCutExcess = sqGlobalCnt > 0.5 ? clamp(sqGlobalExSum / sqGlobalCnt, 0.0, 1.0) : 0.0;
-    float squeezeSource = max(
-      sqCutExcess,
-      hitTall * (0.45 + 0.55 * digFrac)
-    );
-    if (squeezeSource <= 0.05 || sqBladeMass <= 0.01) {
+    float squeezeSource = max(sqCutExcess, hitTall * (0.45 + 0.55 * digFrac));
+    if (squeezeSource <= 0.05) {
       outPaint = srcP;
       outState = srcS;
       return;
     }
 
-    // Probe inward perpendicular to stroke direction toward the knife body to find lateral edge proximity
     float latSignOut = dot(segRVec, sPerp) >= 0.0 ? 1.0 : -1.0;
     vec2 inwardDirWorld = -sPerp * latSignOut;
     float reachPx = clamp(2.0 + squeezeSource * min(7.0, u_radius * 0.14) * mix(1.30, 0.78, visc), 2.0, 9.5);
@@ -1721,45 +1837,60 @@ void main() {
       return;
     }
 
+    float sqLocalVolAccum = 0.0;
+    float sqLocalWAccum = 0.0;
     vec4 sqWAccum = vec4(0.0);
     vec3 sqRAccum = vec3(0.0);
     float sqAlphaAccum = 0.0;
     float sqColW = 0.0;
-    bool useLocalCol = (sqLocalValidW > 0.0001);
+
     for (int i = 0; i < ${MAX_CLUMPS}; i++) {
       if (i >= u_clumpCount) break;
+      vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
+      vec2 dVec = wp - sp;
+      float d2 = dot(dVec, dVec);
+      if (d2 >= localKernSq * 5.3) continue;
+      float bw = exp(-d2 / localKernSq);
+      if (bw <= 0.005) continue;
+      sqLocalWAccum += bw;
+
       vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
       vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
       float slotVol = clamp(slotRes.a, 0.0, 1.0);
       float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
-      if (slotVol <= 0.005 || slotAlpha <= 0.002) continue;
-      float cw = slotVol;
-      if (useLocalCol) {
-        vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
-        vec2 dVec = wp - sp;
-        float d2 = dot(dVec, dVec);
-        if (d2 >= localKernSq * 5.3) continue;
-        float bw = exp(-d2 / localKernSq);
-        if (bw <= 0.005) continue;
-        cw = bw * slotVol;
+      if (slotVol > 0.005 && slotAlpha > 0.002) {
+        sqLocalVolAccum += slotVol * bw;
+        float cw = bw * slotVol;
+        if (u_physicalMix == 1) {
+          vec4 latW = texelFetch(u_reservoir, ivec2(i, 2), 0);
+          vec3 latR = texelFetch(u_reservoir, ivec2(i, 3), 0).rgb;
+          sqWAccum += latW * cw;
+          sqRAccum += latR * cw;
+        } else {
+          sqRAccum += slotRes.rgb * cw;
+        }
+        sqAlphaAccum += slotAlpha * cw;
+        sqColW += cw;
       }
-      if (u_physicalMix == 1) {
-        vec4 latW = texelFetch(u_reservoir, ivec2(i, 2), 0);
-        vec3 latR = texelFetch(u_reservoir, ivec2(i, 3), 0).rgb;
-        sqWAccum += latW * cw;
-        sqRAccum += latR * cw;
-      } else {
-        sqRAccum += slotRes.rgb * cw;
-      }
-      sqAlphaAccum += slotAlpha * cw;
-      sqColW += cw;
     }
-    vec3 bladeCol = vec3(0.0);
+
+    float sqLocalMass = sqLocalWAccum > 0.01 ? clamp(sqLocalVolAccum / sqLocalWAccum, 0.0, 1.0) : globalMass;
+    float sqBladeMass = (sqLocalWAccum > 0.01 && sqColW > 0.0001)
+      ? mix(sqLocalMass, globalMass, 0.14)
+      : (globalMass * 0.25);
+    if (sqBladeMass <= 0.01) {
+      outPaint = srcP;
+      outState = srcS;
+      return;
+    }
+
+    vec3 bladeCol = globalCol;
+    float bladeAlpha = globalAlpha;
     if (sqColW > 0.0001) {
       float invSq = 1.0 / sqColW;
       bladeCol = (u_physicalMix == 1) ? mixboxFromAccum(sqWAccum, sqRAccum, invSq) : clamp(sqRAccum * invSq, 0.0, 1.0);
+      bladeAlpha = clamp(sqAlphaAccum * invSq, 0.0, 1.0);
     }
-    float bladeAlpha = sqColW > 0.0001 ? clamp(sqAlphaAccum / sqColW, 0.0, 1.0) : 0.0;
 
     float squeezeStep = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(2.0, u_radius * 0.22), 0.16, 0.85);
     float beadSrcA = clamp(max(bladeAlpha, srcP.a * hitTall), 0.0, 1.0);
@@ -1786,7 +1917,8 @@ void main() {
     return;
   }
 
-  if (engageW <= 0.005 && curH <= knifeZ + 0.002 && (u_stackHeight == 1 || digFrac < 0.72)) {
+  // Clean blade gliding at/below knifeZ without cutting: exit BEFORE scanning slots
+  if ((globalColW <= 0.0001 || engageW <= 0.005) && curH <= knifeZ + 0.002 && (u_stackHeight == 1 || digFrac < 0.72)) {
     outPaint = srcP;
     outState = srcS;
     return;
@@ -1799,70 +1931,43 @@ void main() {
   float localVolAccum = 0.0;
   float localWAccum = 0.0;
 
-  vec4 globalRgbWAccum = vec4(0.0);
-  vec3 globalRgbRAccum = vec3(0.0);
-  float globalAlphaAccum = 0.0;
-  float globalColW = 0.0;
-  float globalVolSum = 0.0;
-  float globalZSum = 0.0;
-  float globalCnt = 0.0;
+  if (globalColW > 0.0001) {
+    for (int i = 0; i < ${MAX_CLUMPS}; i++) {
+      if (i >= u_clumpCount) break;
+      vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
+      vec2 dVec = wp - sp;
+      float d2 = dot(dVec, dVec);
+      if (d2 >= localKernSq * 5.3) continue;
+      float bw = exp(-d2 / localKernSq);
+      if (bw <= 0.005) continue;
+      localWAccum += bw;
 
-  for (int i = 0; i < ${MAX_CLUMPS}; i++) {
-    if (i >= u_clumpCount) break;
-    vec2 sp = texelFetch(u_clumpTex, ivec2(i, 0), 0).zw;
-    vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
-    vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
-    float slotVol = clamp(slotRes.a, 0.0, 1.0);
-    float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
-    bool slotValid = (slotVol > 0.005 && slotAlpha > 0.002);
-    float effSlotVol = slotValid ? slotVol : 0.0;
-    globalVolSum += effSlotVol;
-    globalZSum += slotValid ? max(0.0, slotZ.r) : 0.0;
-    globalCnt += 1.0;
-
-    vec2 dVec = wp - sp;
-    float d2 = dot(dVec, dVec);
-    float bw = (d2 < localKernSq * 5.3) ? exp(-d2 / localKernSq) : 0.0;
-    if (slotValid) {
-      if (u_physicalMix == 1) {
-        vec4 latW = texelFetch(u_reservoir, ivec2(i, 2), 0);
-        vec3 latR = texelFetch(u_reservoir, ivec2(i, 3), 0).rgb;
-        globalRgbWAccum += latW * effSlotVol;
-        globalRgbRAccum += latR * effSlotVol;
-        if (bw > 0.005) {
-          float cw = bw * effSlotVol;
+      vec4 slotRes = texelFetch(u_reservoir, ivec2(i, 0), 0);
+      vec4 slotZ = texelFetch(u_reservoir, ivec2(i, 1), 0);
+      float slotVol = clamp(slotRes.a, 0.0, 1.0);
+      float slotAlpha = clamp(slotZ.b, 0.0, 1.0);
+      if (slotVol > 0.005 && slotAlpha > 0.002) {
+        localVolAccum += slotVol * bw;
+        float cw = bw * slotVol;
+        if (u_physicalMix == 1) {
+          vec4 latW = texelFetch(u_reservoir, ivec2(i, 2), 0);
+          vec3 latR = texelFetch(u_reservoir, ivec2(i, 3), 0).rgb;
           localRgbWAccum += latW * cw;
           localRgbRAccum += latR * cw;
-          localAlphaAccum += slotAlpha * cw;
-          localColW += cw;
-        }
-      } else {
-        globalRgbRAccum += slotRes.rgb * effSlotVol;
-        if (bw > 0.005) {
-          float cw = bw * effSlotVol;
+        } else {
           localRgbRAccum += slotRes.rgb * cw;
-          localAlphaAccum += slotAlpha * cw;
-          localColW += cw;
         }
+        localAlphaAccum += slotAlpha * cw;
+        localColW += cw;
       }
-      globalAlphaAccum += slotAlpha * effSlotVol;
-      globalColW += effSlotVol;
-    }
-    if (bw > 0.005) {
-      localVolAccum += effSlotVol * bw;
-      localWAccum += bw;
     }
   }
 
-  float globalMass = globalCnt > 0.5 ? clamp(globalVolSum / globalCnt, 0.0, 1.0) : 0.0;
   float localMass = localWAccum > 0.01 ? clamp(localVolAccum / localWAccum, 0.0, 1.0) : globalMass;
-  // Distribute picked-up Z-height paint volume smoothly across loaded blade regions,
-  // while keeping pigment color & translucency strictly spatial so left & right sides smear simultaneously!
   float bladeMass = (localWAccum > 0.01 && localColW > 0.0001)
     ? mix(localMass, globalMass, 0.14)
     : ((globalColW > 0.0001) ? globalMass * 0.25 : 0.0);
 
-  // If blade is clean (no picked-up paint) AND canvas height is at/below knifeZ (or hovering at 0%), glide untouched!
   if ((bladeMass <= 0.005 || engageW <= 0.005) && curH <= knifeZ + 0.002 && (u_stackHeight == 1 || digFrac < 0.72)) {
     outPaint = srcP;
     outState = srcS;
@@ -1876,21 +1981,17 @@ void main() {
     bladeCol = (u_physicalMix == 1) ? mixboxFromAccum(localRgbWAccum, localRgbRAccum, invLcw) : clamp(localRgbRAccum * invLcw, 0.0, 1.0);
     bladeAlpha = clamp(localAlphaAccum * invLcw, 0.0, 1.0);
   } else if (globalColW > 0.0001) {
-    float invGcw = 1.0 / globalColW;
-    bladeCol = (u_physicalMix == 1) ? mixboxFromAccum(globalRgbWAccum, globalRgbRAccum, invGcw) : clamp(globalRgbRAccum * invGcw, 0.0, 1.0);
-    bladeAlpha = clamp(globalAlphaAccum * invGcw, 0.0, 1.0);
+    bladeCol = globalCol;
+    bladeAlpha = globalAlpha;
   } else {
     bladeCol = vec3(0.0);
     bladeAlpha = 0.0;
   }
-  float bladeZCarry = globalCnt > 0.5 ? max(0.0, globalZSum / globalCnt) : 0.0;
 
-  // Canvas-level scrape factor: active only when blade presses down right onto/into canvas relief
   float nearCanvas = 1.0 - smoothstep(0.08, 0.95, knifeZ);
   float pressDown = smoothstep(0.55, 0.96, digFrac);
   float scrapeCanvas = nearCanvas * pressDown;
 
-  // Pure stroke-aligned forward shear (zero unprovoked lateralPush -> zero bell shape or interior streaks!)
   float cutContact = max(hitTall, scrapeCanvas * smoothstep(0.015, 0.12, srcP.a));
   float forwardDrag = clamp(max(u_safeDist, 0.65) * (0.48 + 0.34 * digFrac) * mix(1.42, 0.68, visc), 0.0, 3.6) * bladeMove;
   vec2 pullVec = sDir * forwardDrag;
@@ -1900,18 +2001,11 @@ void main() {
   vec4 pBack = texture(u_paint, uvBack);
   float hBack = (u_stackHeight == 1) ? texture(u_state, uvBack).r : 0.0;
 
-  // Surface Relief, Directional Knife Drag Wisps & Organic Peak Catching
-  // Palette knives distribute OPAQUE paint; as carried film thins out (or along outer blade edges),
-  // paint catches raised canvas peaks & crisp directional drag fibers with zero translucent wash!
   float fineGrain = sampleNoiseLut(wp * 0.55, 0);
   float broadGrain = sampleNoiseLut(wp * 0.085, 1);
-
-  // Longitudinal drag wisps aligned strictly along stroke direction (sDir / sPerp)
-  // Active only in dry-knife breakup tails & organic perimeter feathering (zero interior streaks when loaded!)
   vec2 dragCoord = vec2(dot(wp, sDir) * 0.045, dot(wp, sPerp) * 0.72);
   float dragFibers = sampleNoiseLut(dragCoord, 2);
 
-  // Always query canvas surface texture modulated smoothly by paint thickness (knifeHShield)
   float sHeight = 0.5;
   float sCavity = 0.0;
   if (u_hasSurface == 1) {
@@ -1937,7 +2031,6 @@ void main() {
     ? clamp(mix(0.42 + 0.58 * knifeResist * max(0.55, u_surfToothWeight), 1.0, dryProg) * (1.0 - effCushion * 0.55), 0.30, 1.0)
     : clamp(1.0 - effCushion * 0.55, 0.35, 1.0);
 
-  // Taper drag wisps gently in along outer knife edge and dry breakup tail
   float edgeBand = 1.0 - smoothstep(0.36, 0.76, maxTipA);
   float dragMix = clamp(max(smoothstep(0.18, 0.72, dryProg) * 0.34, edgeBand * 0.36), 0.0, 0.42);
   float basePaperRelief = (u_hasSurface == 1)
@@ -1948,24 +2041,19 @@ void main() {
   float knifeRelief = clamp(mix(cushionedPaperRelief, dragFibers * 0.65 + fineGrain * 0.35, dragMix), 0.0, 1.0);
   knifeRelief = clamp(knifeRelief - smoothstep(0.76, 1.0, absPerp) * 0.15 * (1.0 - bladeMass * 0.60), 0.0, 1.0);
 
-  // Break soft feathered tip alpha organically into crisp peaks/wisps instead of a fuzzy rectangle halo
   float edgePerturb = (knifeRelief - 0.46) * (0.34 + 0.24 * edgeBand);
   float bladeMask = smoothstep(0.22, 0.34, maxTipA + edgePerturb * edgeBand);
   bladeCov = max(smoothstep(0.46, 0.74, maxTipA), bladeMask * smoothstep(0.10, 0.22, maxTipA));
 
-  // Threshold before masking -> ridges always coat crisply & opaquely; skipped valleys drop cleanly to 0
   float dryEff = pow(dryProg, 0.85) * mix(0.68, 1.0, toothActive);
   float toothThresh = mix(-0.10, 0.93, dryEff);
   float toothEdge = mix(0.08, 0.042, smoothstep(0.15, 0.75, dryProg));
   float contactMask = smoothstep(toothThresh - toothEdge, toothThresh + toothEdge, knifeRelief);
-  // Keep blade contact active when pressing/slicing directly through existing layer paint
   float cutPaintEngage = smoothstep(0.02, 0.22, srcP.a) * clamp(max(hitTall, cutContact), 0.0, 1.0);
   contactMask = max(contactMask, cutPaintEngage);
 
   float valleyPack = (u_hasSurface == 1) ? clamp(0.24 + 0.76 * smoothstep(0.86, 0.22, rawPaperH), 0.24, 1.0) : 0.88;
 
-  // Shear existing paint cleanly along stroke direction where blade actually cuts/scrapes;
-  // empty canvas behind the knife never erases or punches holes into newly entered paint!
   float backHasPaint = smoothstep(0.01, 0.12, max(pBack.a, hBack));
   float shearDirMask = (srcP.a > 0.004) ? backHasPaint : 1.0;
   float shearStepScale = (u_prevDistTotal <= 0.001) ? 1.0 : clamp(u_safeDist / max(1.8, u_radius * 0.22), 0.18, 0.78);
@@ -1983,7 +2071,6 @@ void main() {
     smeared = vec4(blendCol * holdA, holdA);
   }
 
-  // Spread carried paint across canvas peaks matching film-thickness break-up & carried translucency
   float knifeDry = 1.0 - smoothstep(0.04, 0.28, bladeMass);
   float depActive = (bladeMass > 0.005 && bladeAlpha > 0.002) ? (smoothstep(0.005, 0.009, bladeMass) * bladeMove * engageW) : 0.0;
   float depAlpha = 0.0;
@@ -2022,7 +2109,6 @@ void main() {
     smeared = lockA > 0.002 ? vec4(cOut * lockA, lockA) : vec4(0.0);
   }
 
-  // Mass-conserving Heightfield Slice & Even Blade Film (no artificial left/right streaks inside blade)
   bool wasBlank = (srcP.a <= 0.02 && curH <= 0.002) || (srcS.b >= 0.0 && srcS.a < -0.5);
   float clampedCurH = (curH > knifeZ) ? mix(curH, knifeZ, bladeCov) : curH;
   float clampedBackH = (curH > knifeZ) ? min(hBack, knifeZ) : curH;
@@ -2063,6 +2149,188 @@ void main() {
   float knifeWet = bladeCov * contactMask * clamp(bladeMass * (1.0 - knifeDry * 0.75) + hitTall * 0.35, 0.0, 1.0) * smoothstep(0.01, 0.25, u_impasto);
   outPaint = smeared;
   outState = vec4(nextH, max(srcS.g * 0.94, knifeWet), nextTagB, nextTagA);
+}
+`;
+
+// Mode 3: Lightweight Paint Scraper / Impasto Carver Shader (no Mixbox, clumpTex, reservoir, or noiseLut)
+const OIL_DEPOSIT_SCRAPER_FS = `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+in vec2 v_uv;
+
+uniform sampler2D u_paint;
+uniform sampler2D u_state;
+uniform sampler2D u_tip;
+uniform sampler2DArray u_surfaceMap;
+uniform sampler2D u_workSurf;
+uniform sampler2D u_selMask;
+
+uniform vec2 u_simOrigin;
+uniform vec4 u_tipUvBounds;
+uniform vec2 u_from;
+uniform vec2 u_dir;
+uniform vec2 u_prevDir;
+uniform float u_safeDist;
+uniform float u_prevDistTotal;
+uniform float u_radius;
+uniform float u_coarseReachR;
+uniform float u_rotCos;
+uniform float u_rotSin;
+
+uniform float u_pressure;
+uniform float u_pressureCrush;
+uniform float u_strokeOpacity;
+uniform float u_paintSupply;
+uniform int u_alphaLock;
+
+uniform int u_hasSurface;
+uniform int u_useBakedSurf;
+uniform float u_surfaceInvScale;
+uniform float u_surfaceBiomeMix;
+uniform float u_surfaceAllowRotate;
+uniform float u_surfaceScaleSpread;
+uniform float u_surfacePatchMix;
+
+uniform int u_hasSelMask;
+uniform vec4 u_selMaskRect;
+uniform int u_nSteps;
+
+${GLSL_SURFACE_BIOME_SAMPLER}
+${OIL_DEPOSIT_HELPERS_COMMON}
+
+layout(location = 0) out vec4 outPaint;
+layout(location = 1) out vec4 outState;
+
+void main() {
+  vec4 srcP = texture(u_paint, v_uv);
+  vec4 srcS = texture(u_state, v_uv);
+
+  if (srcP.a <= 0.002 && srcS.r <= 0.002) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  vec2 wp = u_simOrigin + gl_FragCoord.xy;
+  float selA = selMaskAlpha(wp);
+  if (selA <= 0.004) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  vec2 ap = wp - u_from;
+  float proj = dot(ap, u_dir);
+  float tSeg = clamp(proj / u_safeDist, 0.0, 1.0);
+  vec2 closestSeg = u_from + u_dir * (u_safeDist * tSeg);
+  vec2 segRVec = wp - closestSeg;
+  float d2 = dot(segRVec, segRVec);
+
+  if (d2 >= u_coarseReachR * u_coarseReachR) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  float invR = 1.0 / max(2.0, u_radius);
+  float sMin = max(0.0, proj - u_radius * 1.12);
+  float sMax = min(u_safeDist, proj + u_radius * 1.12);
+  float sSpan = max(0.0, sMax - sMin);
+  int nSteps = max(1, u_nSteps);
+  float effTipStepPx = max(0.42, u_radius * 0.014);
+  int localSteps = min(nSteps, max(1, int(ceil(sSpan / effTipStepPx))));
+  float sStep = sSpan / float(localSteps);
+
+  vec2 dtx0 = wp - (u_from + u_dir * sMin);
+  vec2 uv0 = vec2(
+    ((dtx0.x * u_rotCos - dtx0.y * u_rotSin) * invR + 1.0) * 0.5,
+    ((dtx0.x * u_rotSin + dtx0.y * u_rotCos) * invR + 1.0) * 0.5
+  );
+  vec2 stepUv = vec2(
+    -(u_dir.x * u_rotCos - u_dir.y * u_rotSin) * invR * 0.5 * sStep,
+    -(u_dir.x * u_rotSin + u_dir.y * u_rotCos) * invR * 0.5 * sStep
+  );
+
+  vec2 uvEnd = uv0 + stepUv * float(localSteps);
+  vec2 uvSeg = vec2(
+    ((segRVec.x * u_rotCos - segRVec.y * u_rotSin) * invR + 1.0) * 0.5,
+    ((segRVec.x * u_rotSin + segRVec.y * u_rotCos) * invR + 1.0) * 0.5
+  );
+  vec2 uvBoxMin = min(uvSeg, min(uv0, uvEnd));
+  vec2 uvBoxMax = max(uvSeg, max(uv0, uvEnd));
+  float uvSpanPad = 0.002;
+  if (uvBoxMax.x < u_tipUvBounds.x - uvSpanPad || uvBoxMin.x > u_tipUvBounds.z + uvSpanPad ||
+      uvBoxMax.y < u_tipUvBounds.y - uvSpanPad || uvBoxMin.y > u_tipUvBounds.w + uvSpanPad) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  float maxTipA = 0.0;
+  float maxBladeVert = 0.0;
+  float alphaSum = 0.0;
+  vec2 uvAccum = vec2(0.0);
+  vec2 curUv = uv0;
+
+  for (int k = 0; k <= 30; k++) {
+    if (k > localSteps) break;
+    if (curUv.x >= 0.0 && curUv.x <= 1.0 && curUv.y >= 0.0 && curUv.y <= 1.0) {
+      vec3 tSamp = texture(u_tip, curUv).rgb;
+      if (tSamp.r > 0.015) {
+        float grayVert = mix(1.0 - tSamp.b * 0.55, tSamp.g, 0.35);
+        float vert = tSamp.r * clamp(0.35 + 0.85 * grayVert, 0.20, 1.25);
+        uvAccum += curUv * tSamp.r;
+        alphaSum += tSamp.r;
+        maxTipA = max(maxTipA, tSamp.r);
+        maxBladeVert = max(maxBladeVert, vert);
+      }
+    }
+    curUv += stepUv;
+  }
+
+  float wakeWindow = max(u_radius * 2.4, 28.0);
+  bool isSameWake = (u_prevDistTotal > 0.001) && (srcS.b >= 0.0) && ((u_prevDistTotal - srcS.b) <= wakeWindow);
+  if (isSameWake && maxTipA > 0.005) {
+    vec2 bestTipUv = alphaSum > 0.001 ? (uvAccum / alphaSum) : vec2(0.5);
+    vec2 sDir = mix(u_prevDir, u_dir, tSeg);
+    float sdLen = length(sDir);
+    sDir = sdLen > 0.0001 ? (sDir / sdLen) : u_dir;
+    vec2 dirUvDelta = vec2(
+      (sDir.x * u_rotCos - sDir.y * u_rotSin),
+      (sDir.x * u_rotSin + sDir.y * u_rotCos)
+    ) * 0.085;
+    float aLong1 = texture(u_tip, clamp(bestTipUv + dirUvDelta, 0.0, 1.0)).r;
+    float aLong2 = texture(u_tip, clamp(bestTipUv - dirUvDelta, 0.0, 1.0)).r;
+    float aLong3 = texture(u_tip, clamp(bestTipUv + dirUvDelta * 2.0, 0.0, 1.0)).r;
+    float aLong4 = texture(u_tip, clamp(bestTipUv - dirUvDelta * 2.0, 0.0, 1.0)).r;
+    float smoothBridge = max(maxTipA, max(max(aLong1, aLong2), max(aLong3, aLong4) * 0.90));
+    maxTipA = mix(maxTipA, smoothBridge, 0.82);
+  }
+
+  if (maxTipA <= 0.01) {
+    outPaint = srcP;
+    outState = srcS;
+    return;
+  }
+
+  float sHeight = (u_hasSurface == 1)
+    ? querySurfaceMap(wp).r
+    : 0.5;
+  float crush = pow(u_pressure, 1.15) * (0.45 + 0.55 * u_pressureCrush);
+  float poreStay = (u_hasSurface == 1) ? clamp((1.0 - sHeight) * (1.0 - crush) * 0.65, 0.0, 0.60) : 0.0;
+  float scrapePow = clamp(maxBladeVert * (0.40 + 0.60 * u_pressure) * u_strokeOpacity * (u_paintSupply <= 0.001 ? 0.0 : (0.15 + 0.85 * u_paintSupply)) * (1.0 - poreStay) * selA, 0.0, 1.0);
+  float nextH = max(0.0, srcS.r * (1.0 - scrapePow * 0.92));
+  float nextA = max(0.0, srcP.a * (1.0 - scrapePow * (0.55 + 0.45 * crush)));
+  if (u_alphaLock == 1) nextA = srcP.a;
+  float nextDistTag = scrapePow > 0.01 ? max(srcS.b, u_prevDistTotal) : srcS.b;
+  if (nextA <= 0.002) {
+    outPaint = vec4(0.0);
+    outState = vec4(0.0, 0.0, nextDistTag, 0.0);
+  } else {
+    vec3 baseCol = srcP.a > 0.002 ? clamp(srcP.rgb / srcP.a, 0.0, 1.0) : vec3(0.0);
+    outPaint = vec4(baseCol * nextA, nextA);
+    outState = vec4(nextH, srcS.g * (1.0 - scrapePow * 0.5), nextDistTag, srcS.a);
+  }
 }
 `;
 
@@ -2389,22 +2657,68 @@ export class GpuOilSolver {
         uniforms: ['u_paint', 'u_state']
       },
       {
-        prop: 'progDeposit',
-        locsProp: 'depositLocs',
+        prop: 'progKnifeReduce',
+        locsProp: 'knifeReduceLocs',
         vs: QUAD_UNIT_VS,
-        fs: OIL_DEPOSIT_FS,
-        label: 'Oil:deposit',
+        fs: KNIFE_REDUCE_FS,
+        label: 'Oil:knifeReduce',
+        tier: 'core',
+        uniforms: ['u_reservoir', 'u_clumpCount', 'u_physicalMix']
+      },
+      {
+        prop: 'progDepositBrush',
+        locsProp: 'brushDepositLocs',
+        vs: QUAD_UNIT_VS,
+        fs: OIL_DEPOSIT_BRUSH_FS,
+        label: 'Oil:depositBrush',
         tier: 'core',
         uniforms: [
           'u_paint', 'u_state', 'u_tip', 'u_clumpTex', 'u_reservoir', 'u_surfaceMap', 'u_workSurf', 'u_selMask', 'u_noiseLut',
-          'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_tipUvBounds', 'u_from', 'u_to', 'u_dir', 'u_prevDir',
+          'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_from', 'u_to', 'u_dir', 'u_prevDir',
           'u_safeDist', 'u_prevDistTotal', 'u_radius', 'u_coarseReachR', 'u_rotCos', 'u_rotSin',
-          'u_mode', 'u_clumpCount', 'u_clumpSizeScale', 'u_impasto', 'u_viscosity', 'u_pickupRatio', 'u_pressure',
+          'u_clumpCount', 'u_clumpSizeScale', 'u_clumpBounds', 'u_maxClumpR', 'u_impasto', 'u_viscosity', 'u_pickupRatio', 'u_pressure',
           'u_pressureCrush', 'u_furrowDepth', 'u_hairContrast', 'u_strokeOpacity', 'u_paintSupply',
           'u_surfToothWeight', 'u_heightShield', 'u_stackHeight', 'u_alphaLock', 'u_physicalMix',
           'u_hasSurface', 'u_useBakedSurf', 'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate',
           'u_surfaceScaleSpread', 'u_surfacePatchMix', 'u_surfaceSeed', 'u_surfaceDebrisOffMask',
           'u_surfSlip', 'u_surfResist', 'u_surfChannel', 'u_surfRelief',
+          'u_hasSelMask', 'u_selMaskRect', 'u_nSteps'
+        ]
+      },
+      {
+        prop: 'progDepositSpatula',
+        locsProp: 'spatulaDepositLocs',
+        vs: QUAD_UNIT_VS,
+        fs: OIL_DEPOSIT_SPATULA_FS,
+        label: 'Oil:depositSpatula',
+        tier: 'core',
+        uniforms: [
+          'u_paint', 'u_state', 'u_tip', 'u_clumpTex', 'u_reservoir', 'u_knifeGlobal', 'u_surfaceMap', 'u_workSurf', 'u_selMask', 'u_noiseLut',
+          'u_simOrigin', 'u_texel', 'u_uvClamp', 'u_tipUvBounds', 'u_from', 'u_to', 'u_dir', 'u_prevDir',
+          'u_safeDist', 'u_prevDistTotal', 'u_radius', 'u_coarseReachR', 'u_rotCos', 'u_rotSin',
+          'u_clumpCount', 'u_impasto', 'u_viscosity', 'u_pickupRatio', 'u_pressure',
+          'u_pressureCrush', 'u_strokeOpacity', 'u_paintSupply',
+          'u_surfToothWeight', 'u_heightShield', 'u_stackHeight', 'u_alphaLock', 'u_physicalMix',
+          'u_hasSurface', 'u_useBakedSurf', 'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate',
+          'u_surfaceScaleSpread', 'u_surfacePatchMix', 'u_surfaceSeed', 'u_surfaceDebrisOffMask',
+          'u_surfResist', 'u_surfRelief',
+          'u_hasSelMask', 'u_selMaskRect', 'u_nSteps'
+        ]
+      },
+      {
+        prop: 'progDepositScraper',
+        locsProp: 'scraperDepositLocs',
+        vs: QUAD_UNIT_VS,
+        fs: OIL_DEPOSIT_SCRAPER_FS,
+        label: 'Oil:depositScraper',
+        tier: 'core',
+        uniforms: [
+          'u_paint', 'u_state', 'u_tip', 'u_surfaceMap', 'u_workSurf', 'u_selMask',
+          'u_simOrigin', 'u_tipUvBounds', 'u_from', 'u_dir', 'u_prevDir',
+          'u_safeDist', 'u_prevDistTotal', 'u_radius', 'u_coarseReachR', 'u_rotCos', 'u_rotSin',
+          'u_pressure', 'u_pressureCrush', 'u_strokeOpacity', 'u_paintSupply', 'u_alphaLock',
+          'u_hasSurface', 'u_useBakedSurf', 'u_surfaceInvScale', 'u_surfaceBiomeMix', 'u_surfaceAllowRotate',
+          'u_surfaceScaleSpread', 'u_surfacePatchMix', 'u_surfaceSeed', 'u_surfaceDebrisOffMask',
           'u_hasSelMask', 'u_selMaskRect', 'u_nSteps'
         ]
       },
@@ -2567,11 +2881,12 @@ export class GpuOilSolver {
     this.resA = this._makeTexFBO(MAX_CLUMPS, 4, true, false);
     this.resB = this._makeTexFBO(MAX_CLUMPS, 4, true, false);
     this.resReadTex = this._makeTexFBO(MAX_CLUMPS, 1, false, false);
+    this.knifeGlobal = this._makeTexFBO(1, 2, true, false);
     this.chunkBlitFbo = gl.createFramebuffer();
 
     if (!this.workStateA || !this.workStateB || !this.workPaintA || !this.workPaintB ||
         !this.workOrigLit || !this.workLit || !this.workUnpremult || !this.workSurf ||
-        !this.packScratch || !this.resA || !this.resB || !this.resReadTex || !this.chunkBlitFbo) {
+        !this.packScratch || !this.resA || !this.resB || !this.resReadTex || !this.knifeGlobal || !this.chunkBlitFbo) {
       this.dispose();
       return false;
     }
@@ -3212,81 +3527,81 @@ export class GpuOilSolver {
       gl.scissor(0, 0, 4, 4);
       gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtWorkB);
-      gl.useProgram(this.progDeposit);
+      gl.useProgram(this.progDepositBrush);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.workPaintA.tex);
-      gl.uniform1i(this.depositLocs.u_paint, 0);
+      gl.uniform1i(this.brushDepositLocs.u_paint, 0);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.workStateA.tex);
-      gl.uniform1i(this.depositLocs.u_state, 1);
+      gl.uniform1i(this.brushDepositLocs.u_state, 1);
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
-      gl.uniform1i(this.depositLocs.u_tip, 2);
+      gl.uniform1i(this.brushDepositLocs.u_tip, 2);
       gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
-      gl.uniform1i(this.depositLocs.u_clumpTex, 3);
+      gl.uniform1i(this.brushDepositLocs.u_clumpTex, 3);
       gl.activeTexture(gl.TEXTURE4);
       gl.bindTexture(gl.TEXTURE_2D, this.resB.tex);
-      gl.uniform1i(this.depositLocs.u_reservoir, 4);
+      gl.uniform1i(this.brushDepositLocs.u_reservoir, 4);
       gl.activeTexture(gl.TEXTURE5);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
-      gl.uniform1i(this.depositLocs.u_surfaceMap, 5);
-      gl.uniform1i(this.depositLocs.u_hasSurface, 0);
-      gl.uniform1i(this.depositLocs.u_useBakedSurf, 0);
-      gl.uniform1f(this.depositLocs.u_surfaceInvScale, 1.0 / 320.0);
-      gl.uniform1f(this.depositLocs.u_surfaceBiomeMix, 0.88);
-      gl.uniform1f(this.depositLocs.u_surfaceAllowRotate, 1.0);
-      gl.uniform1f(this.depositLocs.u_surfaceScaleSpread, 1.0);
-      gl.uniform1f(this.depositLocs.u_surfacePatchMix, 0.0);
-      gl.uniform1f(this.depositLocs.u_surfaceSeed, 1337.0);
-      gl.uniform1f(this.depositLocs.u_surfaceDebrisOffMask, 0.0);
-      gl.uniform1f(this.depositLocs.u_surfSlip, 0.5);
-      gl.uniform1f(this.depositLocs.u_surfResist, 0.0);
-      gl.uniform1f(this.depositLocs.u_surfChannel, 0.0);
-      gl.uniform1f(this.depositLocs.u_surfRelief, 0.0);
+      gl.uniform1i(this.brushDepositLocs.u_surfaceMap, 5);
+      gl.uniform1i(this.brushDepositLocs.u_hasSurface, 0);
+      gl.uniform1i(this.brushDepositLocs.u_useBakedSurf, 0);
+      gl.uniform1f(this.brushDepositLocs.u_surfaceInvScale, 1.0 / 320.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfaceBiomeMix, 0.88);
+      gl.uniform1f(this.brushDepositLocs.u_surfaceAllowRotate, 1.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfaceScaleSpread, 1.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfacePatchMix, 0.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfaceSeed, 1337.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfaceDebrisOffMask, 0.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfSlip, 0.5);
+      gl.uniform1f(this.brushDepositLocs.u_surfResist, 0.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfChannel, 0.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfRelief, 0.0);
       gl.activeTexture(gl.TEXTURE6);
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
-      gl.uniform1i(this.depositLocs.u_selMask, 6);
+      gl.uniform1i(this.brushDepositLocs.u_selMask, 6);
       gl.activeTexture(gl.TEXTURE7);
       gl.bindTexture(gl.TEXTURE_2D, this.noiseLutTex);
-      gl.uniform1i(this.depositLocs.u_noiseLut, 7);
+      gl.uniform1i(this.brushDepositLocs.u_noiseLut, 7);
       gl.activeTexture(gl.TEXTURE8);
       gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
-      gl.uniform1i(this.depositLocs.u_workSurf, 8);
-      gl.uniform2f(this.depositLocs.u_simOrigin, 0, 0);
-      gl.uniform2f(this.depositLocs.u_texel, texel, texel);
-      gl.uniform4f(this.depositLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
-      gl.uniform4f(this.depositLocs.u_tipUvBounds, 0.0, 0.0, 1.0, 1.0);
-      gl.uniform2f(this.depositLocs.u_from, 1.0, 1.0);
-      gl.uniform2f(this.depositLocs.u_to, 2.0, 2.0);
-      gl.uniform2f(this.depositLocs.u_dir, 1.0, 0.0);
-      gl.uniform2f(this.depositLocs.u_prevDir, 1.0, 0.0);
-      gl.uniform1f(this.depositLocs.u_safeDist, 1.0);
-      gl.uniform1f(this.depositLocs.u_prevDistTotal, 0.0);
-      gl.uniform1f(this.depositLocs.u_radius, 10.0);
-      gl.uniform1f(this.depositLocs.u_coarseReachR, 12.0);
-      gl.uniform1f(this.depositLocs.u_rotCos, 1.0);
-      gl.uniform1f(this.depositLocs.u_rotSin, 0.0);
-      gl.uniform1i(this.depositLocs.u_mode, 0);
-      gl.uniform1i(this.depositLocs.u_nSteps, 1);
-      gl.uniform1i(this.depositLocs.u_clumpCount, 1);
-      gl.uniform1f(this.depositLocs.u_clumpSizeScale, 1.0);
-      gl.uniform1f(this.depositLocs.u_impasto, 0.75);
-      gl.uniform1f(this.depositLocs.u_viscosity, 0.70);
-      gl.uniform1f(this.depositLocs.u_pickupRatio, 0.55);
-      gl.uniform1f(this.depositLocs.u_pressure, 0.85);
-      gl.uniform1f(this.depositLocs.u_pressureCrush, 0.65);
-      gl.uniform1f(this.depositLocs.u_furrowDepth, 0.42);
-      gl.uniform1f(this.depositLocs.u_hairContrast, 0.48);
-      gl.uniform1f(this.depositLocs.u_strokeOpacity, 1.0);
-      gl.uniform1f(this.depositLocs.u_paintSupply, 1.0);
-      gl.uniform1f(this.depositLocs.u_surfToothWeight, 0.72);
-      gl.uniform1f(this.depositLocs.u_heightShield, 0.65);
-      gl.uniform1i(this.depositLocs.u_stackHeight, 1);
-      gl.uniform1i(this.depositLocs.u_alphaLock, 0);
-      gl.uniform1i(this.depositLocs.u_physicalMix, 1);
-      gl.uniform1i(this.depositLocs.u_hasSelMask, 0);
-      gl.uniform4f(this.depositLocs.u_selMaskRect, 0, 0, 1, 1);
+      gl.uniform1i(this.brushDepositLocs.u_workSurf, 8);
+      gl.uniform2f(this.brushDepositLocs.u_simOrigin, 0, 0);
+      gl.uniform2f(this.brushDepositLocs.u_texel, texel, texel);
+      gl.uniform4f(this.brushDepositLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
+      gl.uniform2f(this.brushDepositLocs.u_from, 1.0, 1.0);
+      gl.uniform2f(this.brushDepositLocs.u_to, 2.0, 2.0);
+      gl.uniform2f(this.brushDepositLocs.u_dir, 1.0, 0.0);
+      gl.uniform2f(this.brushDepositLocs.u_prevDir, 1.0, 0.0);
+      gl.uniform1f(this.brushDepositLocs.u_safeDist, 1.0);
+      gl.uniform1f(this.brushDepositLocs.u_prevDistTotal, 0.0);
+      gl.uniform1f(this.brushDepositLocs.u_radius, 10.0);
+      gl.uniform1f(this.brushDepositLocs.u_coarseReachR, 12.0);
+      gl.uniform1f(this.brushDepositLocs.u_rotCos, 1.0);
+      gl.uniform1f(this.brushDepositLocs.u_rotSin, 0.0);
+      gl.uniform1i(this.brushDepositLocs.u_nSteps, 1);
+      gl.uniform1i(this.brushDepositLocs.u_clumpCount, 1);
+      gl.uniform1f(this.brushDepositLocs.u_clumpSizeScale, 1.0);
+      gl.uniform4f(this.brushDepositLocs.u_clumpBounds, -8.0, -8.0, 12.0, 12.0);
+      gl.uniform1f(this.brushDepositLocs.u_maxClumpR, 8.1);
+      gl.uniform1f(this.brushDepositLocs.u_impasto, 0.75);
+      gl.uniform1f(this.brushDepositLocs.u_viscosity, 0.70);
+      gl.uniform1f(this.brushDepositLocs.u_pickupRatio, 0.55);
+      gl.uniform1f(this.brushDepositLocs.u_pressure, 0.85);
+      gl.uniform1f(this.brushDepositLocs.u_pressureCrush, 0.65);
+      gl.uniform1f(this.brushDepositLocs.u_furrowDepth, 0.42);
+      gl.uniform1f(this.brushDepositLocs.u_hairContrast, 0.48);
+      gl.uniform1f(this.brushDepositLocs.u_strokeOpacity, 1.0);
+      gl.uniform1f(this.brushDepositLocs.u_paintSupply, 1.0);
+      gl.uniform1f(this.brushDepositLocs.u_surfToothWeight, 0.72);
+      gl.uniform1f(this.brushDepositLocs.u_heightShield, 0.65);
+      gl.uniform1i(this.brushDepositLocs.u_stackHeight, 1);
+      gl.uniform1i(this.brushDepositLocs.u_alphaLock, 0);
+      gl.uniform1i(this.brushDepositLocs.u_physicalMix, 1);
+      gl.uniform1i(this.brushDepositLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.brushDepositLocs.u_selMaskRect, 0, 0, 1, 1);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     } else if (stepIdx === 3) {
       gl.enable(gl.SCISSOR_TEST);
@@ -3511,6 +3826,148 @@ export class GpuOilSolver {
       gl.uniform1f(this.bakeSurfLocs.u_surfaceSeed, 1337.0);
       gl.uniform1f(this.bakeSurfLocs.u_surfaceDebrisOffMask, 0.0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else if (stepIdx === 11 && this.progKnifeReduce && this.progDepositSpatula && this.knifeGlobal) {
+      gl.disable(gl.SCISSOR_TEST);
+      gl.viewport(0, 0, 1, 2);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.knifeGlobal.fbo);
+      gl.useProgram(this.progKnifeReduce);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.resB.tex);
+      gl.uniform1i(this.knifeReduceLocs.u_reservoir, 0);
+      gl.uniform1i(this.knifeReduceLocs.u_clumpCount, 1);
+      gl.uniform1i(this.knifeReduceLocs.u_physicalMix, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, 0, 4, 4);
+      gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtWorkB);
+      gl.useProgram(this.progDepositSpatula);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.workPaintA.tex);
+      gl.uniform1i(this.spatulaDepositLocs.u_paint, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.workStateA.tex);
+      gl.uniform1i(this.spatulaDepositLocs.u_state, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.spatulaDepositLocs.u_tip, 2);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
+      gl.uniform1i(this.spatulaDepositLocs.u_clumpTex, 3);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, this.resB.tex);
+      gl.uniform1i(this.spatulaDepositLocs.u_reservoir, 4);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
+      gl.uniform1i(this.spatulaDepositLocs.u_surfaceMap, 5);
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.spatulaDepositLocs.u_selMask, 6);
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, this.noiseLutTex);
+      gl.uniform1i(this.spatulaDepositLocs.u_noiseLut, 7);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.spatulaDepositLocs.u_workSurf, 8);
+      gl.activeTexture(gl.TEXTURE9);
+      gl.bindTexture(gl.TEXTURE_2D, this.knifeGlobal.tex);
+      gl.uniform1i(this.spatulaDepositLocs.u_knifeGlobal, 9);
+      gl.uniform2f(this.spatulaDepositLocs.u_simOrigin, 0, 0);
+      gl.uniform2f(this.spatulaDepositLocs.u_texel, texel, texel);
+      gl.uniform4f(this.spatulaDepositLocs.u_uvClamp, minUv, minUv, maxUv, maxUv);
+      gl.uniform4f(this.spatulaDepositLocs.u_tipUvBounds, 0.0, 0.0, 1.0, 1.0);
+      gl.uniform2f(this.spatulaDepositLocs.u_from, 1.0, 1.0);
+      gl.uniform2f(this.spatulaDepositLocs.u_to, 2.0, 2.0);
+      gl.uniform2f(this.spatulaDepositLocs.u_dir, 1.0, 0.0);
+      gl.uniform2f(this.spatulaDepositLocs.u_prevDir, 1.0, 0.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_safeDist, 1.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_prevDistTotal, 0.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_radius, 10.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_coarseReachR, 12.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_rotCos, 1.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_rotSin, 0.0);
+      gl.uniform1i(this.spatulaDepositLocs.u_clumpCount, 1);
+      gl.uniform1f(this.spatulaDepositLocs.u_impasto, 0.75);
+      gl.uniform1f(this.spatulaDepositLocs.u_viscosity, 0.70);
+      gl.uniform1f(this.spatulaDepositLocs.u_pickupRatio, 0.55);
+      gl.uniform1f(this.spatulaDepositLocs.u_pressure, 0.85);
+      gl.uniform1f(this.spatulaDepositLocs.u_pressureCrush, 0.65);
+      gl.uniform1f(this.spatulaDepositLocs.u_strokeOpacity, 1.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_paintSupply, 1.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfToothWeight, 0.72);
+      gl.uniform1f(this.spatulaDepositLocs.u_heightShield, 0.65);
+      gl.uniform1i(this.spatulaDepositLocs.u_stackHeight, 1);
+      gl.uniform1i(this.spatulaDepositLocs.u_alphaLock, 0);
+      gl.uniform1i(this.spatulaDepositLocs.u_physicalMix, 1);
+      gl.uniform1i(this.spatulaDepositLocs.u_hasSurface, 0);
+      gl.uniform1i(this.spatulaDepositLocs.u_useBakedSurf, 0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfaceInvScale, 1.0 / 320.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfaceBiomeMix, 0.88);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfaceAllowRotate, 1.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfaceScaleSpread, 1.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfacePatchMix, 0.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfaceSeed, 1337.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfaceDebrisOffMask, 0.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfResist, 0.0);
+      gl.uniform1f(this.spatulaDepositLocs.u_surfRelief, 0.0);
+      gl.uniform1i(this.spatulaDepositLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.spatulaDepositLocs.u_selMaskRect, 0, 0, 1, 1);
+      gl.uniform1i(this.spatulaDepositLocs.u_nSteps, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    } else if (stepIdx === 12 && this.progDepositScraper) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(0, 0, 4, 4);
+      gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.mrtWorkB);
+      gl.useProgram(this.progDepositScraper);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.workPaintA.tex);
+      gl.uniform1i(this.scraperDepositLocs.u_paint, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.workStateA.tex);
+      gl.uniform1i(this.scraperDepositLocs.u_state, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.scraperDepositLocs.u_tip, 2);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, getDummySurfaceArrayTex(gl));
+      gl.uniform1i(this.scraperDepositLocs.u_surfaceMap, 5);
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.scraperDepositLocs.u_selMask, 6);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.uniform1i(this.scraperDepositLocs.u_workSurf, 8);
+      gl.uniform2f(this.scraperDepositLocs.u_simOrigin, 0, 0);
+      gl.uniform4f(this.scraperDepositLocs.u_tipUvBounds, 0.0, 0.0, 1.0, 1.0);
+      gl.uniform2f(this.scraperDepositLocs.u_from, 1.0, 1.0);
+      gl.uniform2f(this.scraperDepositLocs.u_dir, 1.0, 0.0);
+      gl.uniform2f(this.scraperDepositLocs.u_prevDir, 1.0, 0.0);
+      gl.uniform1f(this.scraperDepositLocs.u_safeDist, 1.0);
+      gl.uniform1f(this.scraperDepositLocs.u_prevDistTotal, 0.0);
+      gl.uniform1f(this.scraperDepositLocs.u_radius, 10.0);
+      gl.uniform1f(this.scraperDepositLocs.u_coarseReachR, 12.0);
+      gl.uniform1f(this.scraperDepositLocs.u_rotCos, 1.0);
+      gl.uniform1f(this.scraperDepositLocs.u_rotSin, 0.0);
+      gl.uniform1f(this.scraperDepositLocs.u_pressure, 0.85);
+      gl.uniform1f(this.scraperDepositLocs.u_pressureCrush, 0.65);
+      gl.uniform1f(this.scraperDepositLocs.u_strokeOpacity, 1.0);
+      gl.uniform1f(this.scraperDepositLocs.u_paintSupply, 1.0);
+      gl.uniform1i(this.scraperDepositLocs.u_alphaLock, 0);
+      gl.uniform1i(this.scraperDepositLocs.u_hasSurface, 0);
+      gl.uniform1i(this.scraperDepositLocs.u_useBakedSurf, 0);
+      gl.uniform1f(this.scraperDepositLocs.u_surfaceInvScale, 1.0 / 320.0);
+      gl.uniform1f(this.scraperDepositLocs.u_surfaceBiomeMix, 0.88);
+      gl.uniform1f(this.scraperDepositLocs.u_surfaceAllowRotate, 1.0);
+      gl.uniform1f(this.scraperDepositLocs.u_surfaceScaleSpread, 1.0);
+      gl.uniform1f(this.scraperDepositLocs.u_surfacePatchMix, 0.0);
+      gl.uniform1f(this.scraperDepositLocs.u_surfaceSeed, 1337.0);
+      gl.uniform1f(this.scraperDepositLocs.u_surfaceDebrisOffMask, 0.0);
+      gl.uniform1i(this.scraperDepositLocs.u_hasSelMask, 0);
+      gl.uniform4f(this.scraperDepositLocs.u_selMaskRect, 0, 0, 1, 1);
+      gl.uniform1i(this.scraperDepositLocs.u_nSteps, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
   }
 
@@ -3535,6 +3992,12 @@ export class GpuOilSolver {
     if (this.progBakeSurf) {
       this._runPrewarmStep(gl, 10);
     }
+    if (this.progKnifeReduce && this.progDepositSpatula && this.knifeGlobal) {
+      this._runPrewarmStep(gl, 11);
+    }
+    if (this.progDepositScraper) {
+      this._runPrewarmStep(gl, 12);
+    }
     this.hasReservoir = false;
     this._restoreDefaultGlState();
     this._pipelinesWarmed = true;
@@ -3552,7 +4015,10 @@ export class GpuOilSolver {
     this._runPrewarmClear(gl);
     this._restoreDefaultGlState();
 
-    const stepList = [0, 1, 2, 3, 4];
+    const stepList = [0, 1, 2];
+    if (this.progKnifeReduce && this.progDepositSpatula && this.knifeGlobal) stepList.push(11);
+    if (this.progDepositScraper) stepList.push(12);
+    stepList.push(3, 4);
     if (this.progSpongePickup && this.progSpongeDeposit) {
       stepList.push(5, 6);
       if (this.progPackState && this.progUnpackState) stepList.push(7, 8);
@@ -3599,6 +4065,25 @@ export class GpuOilSolver {
     const gl = this.gl;
     const layer = this._strokeLayer >= 0 ? this._strokeLayer : engine.activeLayer;
     const projId = this._strokeProjId || engine.currentProjectId || 'default';
+    const tileWx = tx * TILE_SIZE;
+    const tileWy = ty * TILE_SIZE;
+    const sCX = engine.isStatic ? 0 : Math.floor(tileWx / engine.chunkSize);
+    const eCX = engine.isStatic ? 0 : Math.floor((tileWx + TILE_SIZE - 1) / engine.chunkSize);
+    const sCY = engine.isStatic ? 0 : Math.floor(tileWy / engine.chunkSize);
+    const eCY = engine.isStatic ? 0 : Math.floor((tileWy + TILE_SIZE - 1) / engine.chunkSize);
+
+    // Flush any pending async commits for overlapping chunks BEFORE reading passiveTiles or origLit
+    const commitQ = this.gpuRenderer?.commitQueue;
+    if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
+      for (let cx = sCX; cx <= eCX; cx++) {
+        for (let cy = sCY; cy <= eCY; cy++) {
+          if (!commitQ.hasPendingForChunk || commitQ.hasPendingForChunk(cx, cy, layer, projId)) {
+            engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+          }
+        }
+      }
+    }
+
     const passiveKey = this._getPassiveKey(projId, layer, tx, ty);
     const passiveEntry = this.passiveTiles.get(passiveKey) || null;
 
@@ -3614,8 +4099,8 @@ export class GpuOilSolver {
 
     tile.tx = tx;
     tile.ty = ty;
-    tile.wx = tx * TILE_SIZE;
-    tile.wy = ty * TILE_SIZE;
+    tile.wx = tileWx;
+    tile.wy = tileWy;
     tile.dirty = false;
     tile.minX = TILE_SIZE;
     tile.minY = TILE_SIZE;
@@ -3637,20 +4122,10 @@ export class GpuOilSolver {
     gl.uniform4f(this.rectLocs.u_uvSubRect, 0, 0, 1, 1);
     gl.uniform1i(this.rectLocs.u_tex, 0);
 
-    const sCX = engine.isStatic ? 0 : Math.floor(tile.wx / engine.chunkSize);
-    const eCX = engine.isStatic ? 0 : Math.floor((tile.wx + TILE_SIZE - 1) / engine.chunkSize);
-    const sCY = engine.isStatic ? 0 : Math.floor(tile.wy / engine.chunkSize);
-    const eCY = engine.isStatic ? 0 : Math.floor((tile.wy + TILE_SIZE - 1) / engine.chunkSize);
-
     for (let cx = sCX; cx <= eCX; cx++) {
       for (let cy = sCY; cy <= eCY; cy++) {
         const chunk = engine.isStatic ? engine._getChunk(0, 0) : engine.chunks.get(`${cx},${cy}`);
         if (!chunk) continue;
-
-        const commitQ = this.gpuRenderer?.commitQueue;
-        if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
-          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
-        }
 
         if (chunk.isEmpty && chunk.isEmpty[layer]) {
           if (chunk.gpuDirty && chunk.gpuDirty[layer] && chunk.gpuTextures && chunk.gpuTextures[layer]) {
@@ -3997,6 +4472,63 @@ export class GpuOilSolver {
     this._storeTilesFromWorkRect(tiles, workX, workY, innerX, innerY, innerW, innerH);
   }
 
+  _rectHasPendingCommits(engine, layer, bw, wx0, wy0, wx1, wy1) {
+    const commitQ = this.gpuRenderer?.commitQueue;
+    if (!commitQ || !commitQ.hasPending() || typeof commitQ.hasPendingForChunk !== 'function') return false;
+    const projId = this._strokeProjId || engine.currentProjectId || 'default';
+    if (engine.isStatic) {
+      return !!commitQ.hasPendingForChunk(0, 0, layer, projId);
+    }
+    const tx0 = Math.floor(wx0 / TILE_SIZE);
+    const tx1 = Math.floor((wx1 - 1) / TILE_SIZE);
+    const ty0 = Math.floor(wy0 / TILE_SIZE);
+    const ty1 = Math.floor((wy1 - 1) / TILE_SIZE);
+    const seenChunks = new Set();
+    for (let tx = tx0; tx <= tx1; tx++) {
+      for (let ty = ty0; ty <= ty1; ty++) {
+        if (bw && bw.loadedTileKeys.has(`${tx},${ty}`)) continue;
+        const tWx = tx * TILE_SIZE;
+        const tWy = ty * TILE_SIZE;
+        const sCX = Math.floor(tWx / engine.chunkSize);
+        const eCX = Math.floor((tWx + TILE_SIZE - 1) / engine.chunkSize);
+        const sCY = Math.floor(tWy / engine.chunkSize);
+        const eCY = Math.floor((tWy + TILE_SIZE - 1) / engine.chunkSize);
+        for (let cx = sCX; cx <= eCX; cx++) {
+          for (let cy = sCY; cy <= eCY; cy++) {
+            const cKey = `${cx},${cy}`;
+            if (seenChunks.has(cKey)) continue;
+            seenChunks.add(cKey);
+            if (commitQ.hasPendingForChunk(cx, cy, layer, projId)) return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  _flushCommitsInWorldRect(engine, layer, wx0, wy0, wx1, wy1) {
+    const commitQ = this.gpuRenderer?.commitQueue;
+    if (!commitQ || !commitQ.hasPending() || typeof engine.flushPendingGpuCommitsForChunk !== 'function') return;
+    const projId = this._strokeProjId || engine.currentProjectId || 'default';
+    if (engine.isStatic) {
+      if (!commitQ.hasPendingForChunk || commitQ.hasPendingForChunk(0, 0, layer, projId)) {
+        engine.flushPendingGpuCommitsForChunk(0, 0, layer);
+      }
+      return;
+    }
+    const sCX = Math.floor(wx0 / engine.chunkSize);
+    const eCX = Math.floor((wx1 - 1) / engine.chunkSize);
+    const sCY = Math.floor(wy0 / engine.chunkSize);
+    const eCY = Math.floor((wy1 - 1) / engine.chunkSize);
+    for (let cx = sCX; cx <= eCX; cx++) {
+      for (let cy = sCY; cy <= eCY; cy++) {
+        if (!commitQ.hasPendingForChunk || commitQ.hasPendingForChunk(cx, cy, layer, projId)) {
+          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
+        }
+      }
+    }
+  }
+
   _blitLitToChunksRect(engine, innerX, innerY, innerW, innerH, localX, localY) {
     const gl = this.gl;
     const layer = this._strokeLayer >= 0 ? this._strokeLayer : engine.activeLayer;
@@ -4035,11 +4567,6 @@ export class GpuOilSolver {
         const oh = oy2 - oy;
         if (ow <= 0 || oh <= 0) continue;
         if (hasActivePaintMask(engine) && !doesBoxIntersectSelection(engine, ox, oy, ox2, oy2)) continue;
-
-        const commitQ = this.gpuRenderer?.commitQueue;
-        if (commitQ && commitQ.hasPending() && typeof engine.flushPendingGpuCommitsForChunk === 'function') {
-          engine.flushPendingGpuCommitsForChunk(cx, cy, layer);
-        }
 
         if (!chunk.gpuTextures) chunk.gpuTextures = new Array(engine.layerSettings.length).fill(null);
         if (!chunk.gpuDirty) chunk.gpuDirty = new Array(engine.layerSettings.length).fill(true);
@@ -4293,9 +4820,6 @@ export class GpuOilSolver {
 
   beginStroke(engine, _startPoint, tipRaw, tipBump, tipGray, tipVersion, initColor01, initLoad01, resetReservoir) {
     if (!this.ready || !this.gl || this.gl.isContextLost()) return false;
-    if (this.hasPendingCommits()) {
-      this.flushPendingCommits(engine);
-    }
     this._releaseAllTiles();
     this.touchedChunks.clear();
     this.uploadTipMaps(tipRaw, tipBump, tipGray, 64, tipVersion);
@@ -4404,7 +4928,8 @@ export class GpuOilSolver {
       let bw = this._batchWork;
       if (bw && (
         hydMinX < bw.workX || hydMaxX > bw.workX + WORK_SIZE ||
-        hydMinY < bw.workY || hydMaxY > bw.workY + WORK_SIZE
+        hydMinY < bw.workY || hydMaxY > bw.workY + WORK_SIZE ||
+        this._rectHasPendingCommits(engine, layer, bw, hydMinX, hydMinY, hydMaxX, hydMaxY)
       )) {
         this._flushMoveBatch(engine);
         bw = null;
@@ -4422,6 +4947,9 @@ export class GpuOilSolver {
 
         const bwSelInfo = this.gpuRenderer.prepareWorkSelectionMask(engine, bwWorkX, bwWorkY, WORK_SIZE, WORK_SIZE, WORK_SIZE);
         if (bwSelInfo.mode === 'allOutside') return;
+
+        // Flush any overlapping async commits BEFORE clearing work FBOs so _hydrateBatchTiles never clobbers workPaint/workState
+        this._flushCommitsInWorldRect(engine, layer, hydMinX, hydMinY, hydMaxX, hydMaxY);
 
         const surfMgr = engine.surfaceManager;
         const bwSurfU = surfMgr ? surfMgr.getShaderUniforms() : { active: false };
@@ -4690,6 +5218,72 @@ export class GpuOilSolver {
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       this._swapWork();
+    } else if (params.modeInt === 3) {
+      // 3K. Lightweight Paint Scraper / Impasto Carver Pass (no reservoir pickup or Mixbox)
+      const tipUvB = params.tipUvBounds || [0, 0, 1, 1];
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(scX, scY, scW, scH);
+      gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstMrt());
+      gl.useProgram(this.progDepositScraper);
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this._srcPaint().tex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this._srcState().tex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurf ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_2D, selTex);
+      gl.activeTexture(gl.TEXTURE8);
+      gl.bindTexture(gl.TEXTURE_2D, useBakedSurf ? this.workSurf.tex : this.tipTex);
+      if (!this._samplerInitProgs.has(this.progDepositScraper)) {
+        this._samplerInitProgs.add(this.progDepositScraper);
+        gl.uniform1i(this.scraperDepositLocs.u_paint, 0);
+        gl.uniform1i(this.scraperDepositLocs.u_state, 1);
+        gl.uniform1i(this.scraperDepositLocs.u_tip, 2);
+        gl.uniform1i(this.scraperDepositLocs.u_surfaceMap, 5);
+        gl.uniform1i(this.scraperDepositLocs.u_selMask, 6);
+        gl.uniform1i(this.scraperDepositLocs.u_workSurf, 8);
+      }
+
+      if (!bwRef || bwRef.batchInitProgs.get(this.progDepositScraper) !== batchKey) {
+        if (bwRef) bwRef.batchInitProgs.set(this.progDepositScraper, batchKey);
+        gl.uniform2f(this.scraperDepositLocs.u_simOrigin, workX, workY);
+        gl.uniform1i(this.scraperDepositLocs.u_alphaLock, alphaLock);
+        gl.uniform1i(this.scraperDepositLocs.u_hasSurface, hasSurf ? 1 : 0);
+        gl.uniform1i(this.scraperDepositLocs.u_useBakedSurf, useBakedSurf ? 1 : 0);
+        gl.uniform1f(this.scraperDepositLocs.u_surfaceInvScale, surfU.invScale || (1.0 / 320.0));
+        gl.uniform1f(this.scraperDepositLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
+        gl.uniform1f(this.scraperDepositLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
+        gl.uniform1f(this.scraperDepositLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
+        gl.uniform1f(this.scraperDepositLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
+        gl.uniform1f(this.scraperDepositLocs.u_surfaceSeed, surfU.seed ?? 1337);
+        gl.uniform1f(this.scraperDepositLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
+        gl.uniform1i(this.scraperDepositLocs.u_hasSelMask, hasSelMask);
+        gl.uniform4f(this.scraperDepositLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
+      }
+
+      gl.uniform4f(this.scraperDepositLocs.u_tipUvBounds, tipUvB[0], tipUvB[1], tipUvB[2], tipUvB[3]);
+      gl.uniform2f(this.scraperDepositLocs.u_from, params.fromX, params.fromY);
+      gl.uniform2f(this.scraperDepositLocs.u_dir, params.dirX, params.dirY);
+      gl.uniform2f(this.scraperDepositLocs.u_prevDir, params.prevDX, params.prevDY);
+      gl.uniform1f(this.scraperDepositLocs.u_safeDist, params.safeDist);
+      gl.uniform1f(this.scraperDepositLocs.u_prevDistTotal, params.prevDistTotal);
+      gl.uniform1f(this.scraperDepositLocs.u_radius, params.radius);
+      gl.uniform1f(this.scraperDepositLocs.u_coarseReachR, params.coarseReachR);
+      gl.uniform1f(this.scraperDepositLocs.u_rotCos, params.cosR);
+      gl.uniform1f(this.scraperDepositLocs.u_rotSin, params.sinR);
+      gl.uniform1f(this.scraperDepositLocs.u_pressure, params.pressure);
+      gl.uniform1f(this.scraperDepositLocs.u_pressureCrush, params.pressureCrush);
+      gl.uniform1f(this.scraperDepositLocs.u_strokeOpacity, params.strokeOpacity);
+      gl.uniform1f(this.scraperDepositLocs.u_paintSupply, params.paintSupply);
+      gl.uniform1i(this.scraperDepositLocs.u_nSteps, nSteps);
+
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      this._swapWork();
     } else {
       // 2. Per-Clump Pickup & Reservoir Contamination Pass (48x4: row 0=col/vol, 1=z/wet, 2=Mixbox w, 3=Mixbox r)
       gl.disable(gl.SCISSOR_TEST);
@@ -4752,100 +5346,214 @@ export class GpuOilSolver {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       this._swapRes();
 
-      // 3. Viscoplastic Displacement & Deposition Pass (strictly bounded scissor)
-      const tipUvB = params.tipUvBounds || [0, 0, 1, 1];
-      gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(scX, scY, scW, scH);
-      gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstMrt());
-      gl.useProgram(this.progDeposit);
+      if (params.modeInt === 1) {
+        // 2.5. Global 1x2 Spatula Reservoir Reduction + Mixbox Solve (runs once per step)
+        gl.disable(gl.SCISSOR_TEST);
+        gl.viewport(0, 0, 1, 2);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.knifeGlobal.fbo);
+        gl.useProgram(this.progKnifeReduce);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this._srcRes().tex);
+        if (!this._samplerInitProgs.has(this.progKnifeReduce)) {
+          this._samplerInitProgs.add(this.progKnifeReduce);
+          gl.uniform1i(this.knifeReduceLocs.u_reservoir, 0);
+        }
+        gl.uniform1i(this.knifeReduceLocs.u_clumpCount, clumpCount);
+        gl.uniform1i(this.knifeReduceLocs.u_physicalMix, physicalMix);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this._srcPaint().tex);
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this._srcState().tex);
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
-      gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
-      gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D, this._srcRes().tex);
-      gl.activeTexture(gl.TEXTURE5);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurf ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
-      gl.activeTexture(gl.TEXTURE6);
-      gl.bindTexture(gl.TEXTURE_2D, selTex);
-      gl.activeTexture(gl.TEXTURE7);
-      gl.bindTexture(gl.TEXTURE_2D, this.noiseLutTex);
-      gl.activeTexture(gl.TEXTURE8);
-      gl.bindTexture(gl.TEXTURE_2D, useBakedSurf ? this.workSurf.tex : this.tipTex);
-      if (!this._samplerInitProgs.has(this.progDeposit)) {
-        this._samplerInitProgs.add(this.progDeposit);
-        gl.uniform1i(this.depositLocs.u_paint, 0);
-        gl.uniform1i(this.depositLocs.u_state, 1);
-        gl.uniform1i(this.depositLocs.u_tip, 2);
-        gl.uniform1i(this.depositLocs.u_clumpTex, 3);
-        gl.uniform1i(this.depositLocs.u_reservoir, 4);
-        gl.uniform1i(this.depositLocs.u_surfaceMap, 5);
-        gl.uniform1i(this.depositLocs.u_selMask, 6);
-        gl.uniform1i(this.depositLocs.u_noiseLut, 7);
-        gl.uniform1i(this.depositLocs.u_workSurf, 8);
+        // 3. Dedicated Spatula / Palette Knife Deposition & Flattening Pass
+        const tipUvB = params.tipUvBounds || [0, 0, 1, 1];
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(scX, scY, scW, scH);
+        gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstMrt());
+        gl.useProgram(this.progDepositSpatula);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this._srcPaint().tex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this._srcState().tex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, this._srcRes().tex);
+        gl.activeTexture(gl.TEXTURE5);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurf ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D, selTex);
+        gl.activeTexture(gl.TEXTURE7);
+        gl.bindTexture(gl.TEXTURE_2D, this.noiseLutTex);
+        gl.activeTexture(gl.TEXTURE8);
+        gl.bindTexture(gl.TEXTURE_2D, useBakedSurf ? this.workSurf.tex : this.tipTex);
+        gl.activeTexture(gl.TEXTURE9);
+        gl.bindTexture(gl.TEXTURE_2D, this.knifeGlobal.tex);
+        if (!this._samplerInitProgs.has(this.progDepositSpatula)) {
+          this._samplerInitProgs.add(this.progDepositSpatula);
+          gl.uniform1i(this.spatulaDepositLocs.u_paint, 0);
+          gl.uniform1i(this.spatulaDepositLocs.u_state, 1);
+          gl.uniform1i(this.spatulaDepositLocs.u_tip, 2);
+          gl.uniform1i(this.spatulaDepositLocs.u_clumpTex, 3);
+          gl.uniform1i(this.spatulaDepositLocs.u_reservoir, 4);
+          gl.uniform1i(this.spatulaDepositLocs.u_surfaceMap, 5);
+          gl.uniform1i(this.spatulaDepositLocs.u_selMask, 6);
+          gl.uniform1i(this.spatulaDepositLocs.u_noiseLut, 7);
+          gl.uniform1i(this.spatulaDepositLocs.u_workSurf, 8);
+          gl.uniform1i(this.spatulaDepositLocs.u_knifeGlobal, 9);
+        }
+
+        if (!bwRef || bwRef.batchInitProgs.get(this.progDepositSpatula) !== batchKey) {
+          if (bwRef) bwRef.batchInitProgs.set(this.progDepositSpatula, batchKey);
+          gl.uniform2f(this.spatulaDepositLocs.u_simOrigin, workX, workY);
+          gl.uniform2f(this.spatulaDepositLocs.u_texel, texel, texel);
+          gl.uniform4f(this.spatulaDepositLocs.u_uvClamp, minU, minV, maxU, maxV);
+          gl.uniform1i(this.spatulaDepositLocs.u_alphaLock, alphaLock);
+          gl.uniform1i(this.spatulaDepositLocs.u_physicalMix, physicalMix);
+          gl.uniform1i(this.spatulaDepositLocs.u_hasSurface, hasSurf ? 1 : 0);
+          gl.uniform1i(this.spatulaDepositLocs.u_useBakedSurf, useBakedSurf ? 1 : 0);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfaceInvScale, surfU.invScale || (1.0 / 320.0));
+          gl.uniform1f(this.spatulaDepositLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfaceSeed, surfU.seed ?? 1337);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfResist, surfU.resist ?? 0.0);
+          gl.uniform1f(this.spatulaDepositLocs.u_surfRelief, surfU.relief ?? 0.0);
+          gl.uniform1i(this.spatulaDepositLocs.u_hasSelMask, hasSelMask);
+          gl.uniform4f(this.spatulaDepositLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
+        }
+
+        gl.uniform4f(this.spatulaDepositLocs.u_tipUvBounds, tipUvB[0], tipUvB[1], tipUvB[2], tipUvB[3]);
+        gl.uniform2f(this.spatulaDepositLocs.u_from, params.fromX, params.fromY);
+        gl.uniform2f(this.spatulaDepositLocs.u_to, params.toX, params.toY);
+        gl.uniform2f(this.spatulaDepositLocs.u_dir, params.dirX, params.dirY);
+        gl.uniform2f(this.spatulaDepositLocs.u_prevDir, params.prevDX, params.prevDY);
+        gl.uniform1f(this.spatulaDepositLocs.u_safeDist, params.safeDist);
+        gl.uniform1f(this.spatulaDepositLocs.u_prevDistTotal, params.prevDistTotal);
+        gl.uniform1f(this.spatulaDepositLocs.u_radius, params.radius);
+        gl.uniform1f(this.spatulaDepositLocs.u_coarseReachR, params.coarseReachR);
+        gl.uniform1f(this.spatulaDepositLocs.u_rotCos, params.cosR);
+        gl.uniform1f(this.spatulaDepositLocs.u_rotSin, params.sinR);
+
+        gl.uniform1i(this.spatulaDepositLocs.u_clumpCount, clumpCount);
+        gl.uniform1f(this.spatulaDepositLocs.u_impasto, params.impasto);
+        gl.uniform1f(this.spatulaDepositLocs.u_viscosity, params.viscosity);
+        gl.uniform1f(this.spatulaDepositLocs.u_pickupRatio, params.pickupRatio);
+        gl.uniform1f(this.spatulaDepositLocs.u_pressure, params.pressure);
+        gl.uniform1f(this.spatulaDepositLocs.u_pressureCrush, params.pressureCrush);
+        gl.uniform1f(this.spatulaDepositLocs.u_strokeOpacity, params.strokeOpacity);
+        gl.uniform1f(this.spatulaDepositLocs.u_paintSupply, params.paintSupply);
+        gl.uniform1f(this.spatulaDepositLocs.u_surfToothWeight, params.surfToothWeight);
+        gl.uniform1f(this.spatulaDepositLocs.u_heightShield, params.heightShield !== undefined ? params.heightShield : 0.65);
+        gl.uniform1i(this.spatulaDepositLocs.u_stackHeight, params.stackHeight ? 1 : 0);
+        gl.uniform1i(this.spatulaDepositLocs.u_nSteps, nSteps);
+
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        this._swapWork();
+      } else {
+        // 3. Dedicated Oil Brush Viscoplastic Displacement & Clump Deposition Pass
+        const cMinX = params.clumpMinX !== undefined ? params.clumpMinX : depWorkX;
+        const cMinY = params.clumpMinY !== undefined ? params.clumpMinY : depWorkY;
+        const cMaxX = params.clumpMaxX !== undefined ? params.clumpMaxX : (depWorkX + depBoxW);
+        const cMaxY = params.clumpMaxY !== undefined ? params.clumpMaxY : (depWorkY + depBoxH);
+        const effMaxClumpR = Math.max(1.4, params.maxClumpR || params.radius || 10.0) + 0.05;
+
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(scX, scY, scW, scH);
+        gl.viewport(0, 0, WORK_SIZE, WORK_SIZE);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this._dstMrt());
+        gl.useProgram(this.progDepositBrush);
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this._srcPaint().tex);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this._srcState().tex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.tipTex);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.clumpTex);
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, this._srcRes().tex);
+        gl.activeTexture(gl.TEXTURE5);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, hasSurf ? surfTex.mapTex : getDummySurfaceArrayTex(gl));
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D, selTex);
+        gl.activeTexture(gl.TEXTURE7);
+        gl.bindTexture(gl.TEXTURE_2D, this.noiseLutTex);
+        gl.activeTexture(gl.TEXTURE8);
+        gl.bindTexture(gl.TEXTURE_2D, useBakedSurf ? this.workSurf.tex : this.tipTex);
+        if (!this._samplerInitProgs.has(this.progDepositBrush)) {
+          this._samplerInitProgs.add(this.progDepositBrush);
+          gl.uniform1i(this.brushDepositLocs.u_paint, 0);
+          gl.uniform1i(this.brushDepositLocs.u_state, 1);
+          gl.uniform1i(this.brushDepositLocs.u_tip, 2);
+          gl.uniform1i(this.brushDepositLocs.u_clumpTex, 3);
+          gl.uniform1i(this.brushDepositLocs.u_reservoir, 4);
+          gl.uniform1i(this.brushDepositLocs.u_surfaceMap, 5);
+          gl.uniform1i(this.brushDepositLocs.u_selMask, 6);
+          gl.uniform1i(this.brushDepositLocs.u_noiseLut, 7);
+          gl.uniform1i(this.brushDepositLocs.u_workSurf, 8);
+        }
+
+        if (!bwRef || bwRef.batchInitProgs.get(this.progDepositBrush) !== batchKey) {
+          if (bwRef) bwRef.batchInitProgs.set(this.progDepositBrush, batchKey);
+          gl.uniform2f(this.brushDepositLocs.u_simOrigin, workX, workY);
+          gl.uniform2f(this.brushDepositLocs.u_texel, texel, texel);
+          gl.uniform4f(this.brushDepositLocs.u_uvClamp, minU, minV, maxU, maxV);
+          gl.uniform1i(this.brushDepositLocs.u_alphaLock, alphaLock);
+          gl.uniform1i(this.brushDepositLocs.u_physicalMix, physicalMix);
+          gl.uniform1i(this.brushDepositLocs.u_hasSurface, hasSurf ? 1 : 0);
+          gl.uniform1i(this.brushDepositLocs.u_useBakedSurf, useBakedSurf ? 1 : 0);
+          gl.uniform1f(this.brushDepositLocs.u_surfaceInvScale, surfU.invScale || (1.0 / 320.0));
+          gl.uniform1f(this.brushDepositLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
+          gl.uniform1f(this.brushDepositLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
+          gl.uniform1f(this.brushDepositLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
+          gl.uniform1f(this.brushDepositLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
+          gl.uniform1f(this.brushDepositLocs.u_surfaceSeed, surfU.seed ?? 1337);
+          gl.uniform1f(this.brushDepositLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
+          gl.uniform1f(this.brushDepositLocs.u_surfSlip, surfU.slip ?? 0.5);
+          gl.uniform1f(this.brushDepositLocs.u_surfResist, surfU.resist ?? 0.0);
+          gl.uniform1f(this.brushDepositLocs.u_surfChannel, surfU.channel ?? 0.0);
+          gl.uniform1f(this.brushDepositLocs.u_surfRelief, surfU.relief ?? 0.0);
+          gl.uniform1i(this.brushDepositLocs.u_hasSelMask, hasSelMask);
+          gl.uniform4f(this.brushDepositLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
+        }
+
+        gl.uniform2f(this.brushDepositLocs.u_from, params.fromX, params.fromY);
+        gl.uniform2f(this.brushDepositLocs.u_to, params.toX, params.toY);
+        gl.uniform2f(this.brushDepositLocs.u_dir, params.dirX, params.dirY);
+        gl.uniform2f(this.brushDepositLocs.u_prevDir, params.prevDX, params.prevDY);
+        gl.uniform1f(this.brushDepositLocs.u_safeDist, params.safeDist);
+        gl.uniform1f(this.brushDepositLocs.u_prevDistTotal, params.prevDistTotal);
+        gl.uniform1f(this.brushDepositLocs.u_radius, params.radius);
+        gl.uniform1f(this.brushDepositLocs.u_coarseReachR, params.coarseReachR);
+        gl.uniform1f(this.brushDepositLocs.u_rotCos, params.cosR);
+        gl.uniform1f(this.brushDepositLocs.u_rotSin, params.sinR);
+
+        gl.uniform1i(this.brushDepositLocs.u_clumpCount, clumpCount);
+        gl.uniform1f(this.brushDepositLocs.u_clumpSizeScale, params.clumpSizeScale ?? 1.0);
+        gl.uniform4f(this.brushDepositLocs.u_clumpBounds, cMinX - 0.05, cMinY - 0.05, cMaxX + 0.05, cMaxY + 0.05);
+        gl.uniform1f(this.brushDepositLocs.u_maxClumpR, effMaxClumpR);
+        gl.uniform1f(this.brushDepositLocs.u_impasto, params.impasto);
+        gl.uniform1f(this.brushDepositLocs.u_viscosity, params.viscosity);
+        gl.uniform1f(this.brushDepositLocs.u_pickupRatio, params.pickupRatio);
+        gl.uniform1f(this.brushDepositLocs.u_pressure, params.pressure);
+        gl.uniform1f(this.brushDepositLocs.u_pressureCrush, params.pressureCrush);
+        gl.uniform1f(this.brushDepositLocs.u_furrowDepth, params.furrowDepth);
+        gl.uniform1f(this.brushDepositLocs.u_hairContrast, params.hairContrast);
+        gl.uniform1f(this.brushDepositLocs.u_strokeOpacity, params.strokeOpacity);
+        gl.uniform1f(this.brushDepositLocs.u_paintSupply, params.paintSupply);
+        gl.uniform1f(this.brushDepositLocs.u_surfToothWeight, params.surfToothWeight);
+        gl.uniform1f(this.brushDepositLocs.u_heightShield, params.heightShield !== undefined ? params.heightShield : 0.65);
+        gl.uniform1i(this.brushDepositLocs.u_stackHeight, params.stackHeight ? 1 : 0);
+        gl.uniform1i(this.brushDepositLocs.u_nSteps, nSteps);
+
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        this._swapWork();
       }
-
-      if (!bwRef || bwRef.batchInitProgs.get(this.progDeposit) !== batchKey) {
-        if (bwRef) bwRef.batchInitProgs.set(this.progDeposit, batchKey);
-        gl.uniform2f(this.depositLocs.u_simOrigin, workX, workY);
-        gl.uniform2f(this.depositLocs.u_texel, texel, texel);
-        gl.uniform4f(this.depositLocs.u_uvClamp, minU, minV, maxU, maxV);
-        gl.uniform1i(this.depositLocs.u_alphaLock, alphaLock);
-        gl.uniform1i(this.depositLocs.u_physicalMix, physicalMix);
-        gl.uniform1i(this.depositLocs.u_hasSurface, hasSurf ? 1 : 0);
-        gl.uniform1i(this.depositLocs.u_useBakedSurf, useBakedSurf ? 1 : 0);
-        gl.uniform1f(this.depositLocs.u_surfaceInvScale, surfU.invScale || (1.0 / 320.0));
-        gl.uniform1f(this.depositLocs.u_surfaceBiomeMix, surfU.biomeMix ?? 0.88);
-        gl.uniform1f(this.depositLocs.u_surfaceAllowRotate, surfU.allowRotate ?? 1.0);
-        gl.uniform1f(this.depositLocs.u_surfaceScaleSpread, surfU.scaleSpread ?? 1.0);
-        gl.uniform1f(this.depositLocs.u_surfacePatchMix, surfU.patchMix ?? 0.58);
-        gl.uniform1f(this.depositLocs.u_surfaceSeed, surfU.seed ?? 1337);
-        gl.uniform1f(this.depositLocs.u_surfaceDebrisOffMask, surfU.debrisOffMask ?? 0.0);
-        gl.uniform1f(this.depositLocs.u_surfSlip, surfU.slip ?? 0.5);
-        gl.uniform1f(this.depositLocs.u_surfResist, surfU.resist ?? 0.0);
-        gl.uniform1f(this.depositLocs.u_surfChannel, surfU.channel ?? 0.0);
-        gl.uniform1f(this.depositLocs.u_surfRelief, surfU.relief ?? 0.0);
-        gl.uniform1i(this.depositLocs.u_hasSelMask, hasSelMask);
-        gl.uniform4f(this.depositLocs.u_selMaskRect, selRect[0], selRect[1], selRect[2], selRect[3]);
-      }
-
-      gl.uniform4f(this.depositLocs.u_tipUvBounds, tipUvB[0], tipUvB[1], tipUvB[2], tipUvB[3]);
-      gl.uniform2f(this.depositLocs.u_from, params.fromX, params.fromY);
-      gl.uniform2f(this.depositLocs.u_to, params.toX, params.toY);
-      gl.uniform2f(this.depositLocs.u_dir, params.dirX, params.dirY);
-      gl.uniform2f(this.depositLocs.u_prevDir, params.prevDX, params.prevDY);
-      gl.uniform1f(this.depositLocs.u_safeDist, params.safeDist);
-      gl.uniform1f(this.depositLocs.u_prevDistTotal, params.prevDistTotal);
-      gl.uniform1f(this.depositLocs.u_radius, params.radius);
-      gl.uniform1f(this.depositLocs.u_coarseReachR, params.coarseReachR);
-      gl.uniform1f(this.depositLocs.u_rotCos, params.cosR);
-      gl.uniform1f(this.depositLocs.u_rotSin, params.sinR);
-
-      gl.uniform1i(this.depositLocs.u_mode, params.modeInt);
-      gl.uniform1i(this.depositLocs.u_clumpCount, clumpCount);
-      gl.uniform1f(this.depositLocs.u_clumpSizeScale, params.clumpSizeScale ?? 1.0);
-      gl.uniform1f(this.depositLocs.u_impasto, params.impasto);
-      gl.uniform1f(this.depositLocs.u_viscosity, params.viscosity);
-      gl.uniform1f(this.depositLocs.u_pickupRatio, params.pickupRatio);
-      gl.uniform1f(this.depositLocs.u_pressure, params.pressure);
-      gl.uniform1f(this.depositLocs.u_pressureCrush, params.pressureCrush);
-      gl.uniform1f(this.depositLocs.u_furrowDepth, params.furrowDepth);
-      gl.uniform1f(this.depositLocs.u_hairContrast, params.hairContrast);
-      gl.uniform1f(this.depositLocs.u_strokeOpacity, params.strokeOpacity);
-      gl.uniform1f(this.depositLocs.u_paintSupply, params.paintSupply);
-      gl.uniform1f(this.depositLocs.u_surfToothWeight, params.surfToothWeight);
-      gl.uniform1f(this.depositLocs.u_heightShield, params.heightShield !== undefined ? params.heightShield : 0.65);
-      gl.uniform1i(this.depositLocs.u_stackHeight, params.stackHeight ? 1 : 0);
-      gl.uniform1i(this.depositLocs.u_nSteps, nSteps);
-
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
-      this._swapWork();
     }
 
     if (this._inMoveBatch) {
@@ -5414,7 +6122,6 @@ export class GpuOilSolver {
 
   cancel(engine = null, restoreDirty = true) {
     this._resetMoveBatch();
-    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     this._discardReservoirReads();
     const targetEngine = engine || (this.gpuRenderer ? this.gpuRenderer.engine : null);
     const layer = this._strokeLayer >= 0 ? this._strokeLayer : (targetEngine ? targetEngine.activeLayer : -1);
@@ -5463,6 +6170,7 @@ export class GpuOilSolver {
   }
 
   resetProjectState(prevProjId = null) {
+    this.gpuRenderer?.commitQueue?.discardByOwner?.(this);
     this.cancel(null);
     if (prevProjId) {
       const del = [];
@@ -5513,7 +6221,8 @@ export class GpuOilSolver {
     };
     [
       this.workStateA, this.workStateB, this.workPaintA, this.workPaintB,
-      this.workOrigLit, this.workLit, this.workUnpremult, this.workSurf, this.packScratch, this.resA, this.resB, this.resReadTex
+      this.workOrigLit, this.workLit, this.workUnpremult, this.workSurf, this.packScratch,
+      this.resA, this.resB, this.resReadTex, this.knifeGlobal
     ].forEach(delTexFbo);
     if (this.mrtWorkA) gl.deleteFramebuffer(this.mrtWorkA);
     if (this.mrtWorkB) gl.deleteFramebuffer(this.mrtWorkB);
@@ -5524,7 +6233,8 @@ export class GpuOilSolver {
     if (this.noiseLutTex) gl.deleteTexture(this.noiseLutTex);
     [
       this.progRectMap, this.progCopyMrt, this.progBakeSurf, this.progSeedPaint, this.progSeedHeight, this.progPackState, this.progUnpackState,
-      this.progPickup, this.progDeposit, this.progSpongePickup, this.progSpongeDeposit,
+      this.progPickup, this.progKnifeReduce, this.progDepositBrush, this.progDepositSpatula, this.progDepositScraper,
+      this.progSpongePickup, this.progSpongeDeposit,
       this.progLight, this.progUnpremult
     ].forEach(p => { if (p) gl.deleteProgram(p); });
     this._samplerInitProgs.clear();

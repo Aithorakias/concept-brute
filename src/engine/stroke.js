@@ -157,14 +157,16 @@ export function _startStroke(e) {
       document.activeElement.blur();
   }
 
-  // Check if we are panning (Space) or zooming (Z)
-  if (this.keys[' '] || this.isPanningMode) {
+  // Check if we are panning, zooming, or rotating
+  if (this._isActionKeyHeld('view_pan_drag', e) || this.isPanningMode) {
       this.isPanning = true;
       return;
   }
   
-  if (this.keys['z'] || this.isZoomingMode || this.keys['r']) {
-      this.isZooming = this.keys['z'] || this.isZoomingMode;
+  const zoomKeyHeld = this._isActionKeyHeld('view_zoom_drag', e);
+  const rotateKeyHeld = this._isActionKeyHeld('view_rotate_drag', e);
+  if (zoomKeyHeld || this.isZoomingMode || rotateKeyHeld) {
+      this.isZooming = zoomKeyHeld || this.isZoomingMode;
       this.transformAnchor = { x: e.clientX, y: e.clientY };
       this.lastMousePos = { x: e.clientX, y: e.clientY };
       return;
@@ -178,8 +180,8 @@ export function _startStroke(e) {
       return; // STOP HERE, don't start drawing
   }
 
-  // NEW: Handle Alt-Click for picking (disabled during active floating selection transform where Alt toggles non-uniform scale)
-  if (e.altKey && this.brush.type !== TOOLS.LASSO && !this.floatingSelection) {
+  // Handle Eyedropper hold-click (disabled during active floating selection transform where Alt toggles non-uniform scale)
+  if (this._isActionKeyHeld('eyedropper_hold', e) && this.brush.type !== TOOLS.LASSO && !this.floatingSelection) {
       const color = this.pickColor(e.clientX, e.clientY);
       this._notifyPicker(e.clientX, e.clientY, color, true); // true = SET color now
       return; // STOP HERE, don't start drawing
@@ -204,7 +206,7 @@ export function _startStroke(e) {
 
   // If the active layer is hidden, do not accept strokes or actions into it
   if (this.layerSettings[this.activeLayer] && !this.layerSettings[this.activeLayer].visible) {
-      const isCtrlStencilHidden = Boolean(this.keys['control'] || this.keys['meta'] || e.ctrlKey || e.metaKey);
+      const isCtrlStencilHidden = this._isActionKeyHeld('sel_move_ctrl_drag', e);
       const hasStencilHit = !this.floatingSelection && this.stencilManager?.hitTestGizmo?.(e.clientX, e.clientY, isCtrlStencilHidden && !this.activeSelectionPath);
       if (!this.floatingSelection && !hasStencilHit && tryAutoSwitchToOutsideReference(this, e)) {
           return;
@@ -291,7 +293,7 @@ export function _startStroke(e) {
           }
 
           this._gizmoDrag = dragInfo;
-          updateGizmoHoverUI(this, e.clientX, e.clientY, Boolean(e.altKey || this.keys['alt']), hit);
+          updateGizmoHoverUI(this, e.clientX, e.clientY, this._isActionKeyHeld('gizmo_scale_nonuniform', e), hit);
           return;
       } else {
           // Click far outside selection: apply it and fall through
@@ -300,7 +302,7 @@ export function _startStroke(e) {
   }
 
   // Stencil Outward-Outline Move, Outside-Box Rotate, or Global Ctrl/Meta+Drag Move
-  const isCtrlStencil = Boolean(this.keys['control'] || this.keys['meta'] || e.ctrlKey || e.metaKey);
+  const isCtrlStencil = this._isActionKeyHeld('sel_move_ctrl_drag', e);
   const stencilHit = this.stencilManager?.hitTestGizmo?.(e.clientX, e.clientY, isCtrlStencil && !this.activeSelectionPath);
   if (stencilHit) {
       if (this.onDrawStart) this.onDrawStart();
@@ -313,7 +315,7 @@ export function _startStroke(e) {
   }
 
   // Global Ctrl/Meta+Drag Selection Move regardless of active tool
-  if (!this.floatingSelection && this.activeSelectionPath && (this.keys['control'] || this.keys['meta'] || e.ctrlKey || e.metaKey)) {
+  if (!this.floatingSelection && this.activeSelectionPath && this._isActionKeyHeld('sel_move_ctrl_drag', e)) {
       if (this.onDrawStart) this.onDrawStart();
       this.isDrawing = true;
       this._isMovingSelection = true;
@@ -335,9 +337,9 @@ export function _startStroke(e) {
 
   // Handle Ctrl+Drag Move Selection, Shape/Wand/Color subtools, or Lasso start
   if (this.brush.type === TOOLS.LASSO) {
-      const isCtrlMove = Boolean((this.keys['control'] || this.keys['meta'] || e.ctrlKey || e.metaKey) && this.activeSelectionPath);
-      const isAdditive = Boolean(this.keys['shift'] || e.shiftKey);
-      const isSubtractive = Boolean(this.keys['alt'] || e.altKey);
+      const isCtrlMove = Boolean(this._isActionKeyHeld('sel_move_ctrl_drag', e) && this.activeSelectionPath);
+      const isAdditive = this._isActionKeyHeld('lasso_add_hold', e);
+      const isSubtractive = this._isActionKeyHeld('lasso_sub_hold', e);
 
       this._selectionBeforeStroke = cloneSelectionPath(this.activeSelectionPath);
       this._shapeStartWorld = null;
@@ -535,7 +537,9 @@ export function _startStroke(e) {
       startSmudgeStroke(this, worldPos);
   } else if (toolType === TOOLS.FLUID) {
       if (isOilSub) {
-          flushCommitQueueIfPending();
+          if (!gpuAvailable) {
+              flushCommitQueueIfPending();
+          }
           startOilPaintStroke(this, worldPos);
       } else {
           if (!gpuAvailable) {
@@ -693,11 +697,12 @@ export function _moveStroke(e) {
   const _pmMove0 = (this.perfMonitor && this.perfMonitor.enabled) ? performance.now() : 0;
   if (this.isDrawing && this.onDrawMove) this.onDrawMove();
 
-  if (this.isPanning || (this.keys['r'] && this.isMouseDown)) {
+  const isRotateDragHeld = this._isActionKeyHeld('view_rotate_drag', e);
+  if (this.isPanning || (isRotateDragHeld && this.isMouseDown)) {
       let dx = e.clientX - this.lastMousePos.x;
       let dy = e.clientY - this.lastMousePos.y;
       
-      if (this.keys['r']) {
+      if (isRotateDragHeld) {
           // Rotate
           const rect = this.getContainerRect();
           const cx = rect.left + rect.width / 2;
@@ -772,8 +777,8 @@ export function _moveStroke(e) {
       const world = this._screenToWorld(sx, sy);
       const wx = world.wx;
       const wy = world.wy;
-      const isAltDown = Boolean(e.altKey || this.keys['alt']);
-      const isShiftDown = Boolean(e.shiftKey || this.keys['shift']);
+      const isAltDown = this._isActionKeyHeld('gizmo_scale_nonuniform', e);
+      const isShiftDown = this._isActionKeyHeld('gizmo_rotate_snap', e);
 
       if (drag && drag.zone === 'opacity') {
           const dy = e.clientY - drag.startClientY;
@@ -972,7 +977,7 @@ export function _moveStroke(e) {
               }
           }
       } else if (drag && drag.zone === 'move') {
-          if (this.keys['t']) {
+          if (this._isActionKeyHeld('sel_drag_opacity', e)) {
               const dy = e.clientY - this.lastMousePos.y;
               sel.opacity = Math.max(0, Math.min(1, (sel.opacity !== undefined ? sel.opacity : 1) - dy * 0.01));
           } else {
@@ -1016,16 +1021,16 @@ export function _moveStroke(e) {
       const dwx = m2.wx - m1.wx;
       const dwy = m2.wy - m1.wy;
 
-      if (this.keys['t']) {
+      if (this._isActionKeyHeld('sel_drag_opacity', e)) {
           const dy = e.clientY - this.lastMousePos.y;
           const opDelta = -dy * 0.01;
           sel.opacity = Math.max(0, Math.min(1, (sel.opacity !== undefined ? sel.opacity : 1) + opDelta));
           this._status(`OPACITY: ${Math.round(sel.opacity * 100)}%`);
-      } else if (this.keys['shift']) {
+      } else if (this._isActionKeyHeld('ref_move_scale_drag', e)) {
           const dy = e.clientY - this.lastMousePos.y;
           const factor = 1 + dy * 0.01;
           sel.scale = (sel.scale || 1) * factor;
-      } else if (this.keys['alt'] || this.keys['control']) {
+      } else if (this._isActionKeyHeld('ref_move_rotate_drag', e)) {
           const dx = e.clientX - this.lastMousePos.x;
           const factor = dx * 0.01;
           sel.rotation = (sel.rotation || 0) + factor;
@@ -1050,8 +1055,8 @@ export function _moveStroke(e) {
   const m = this._getMousePos(e);
   let currentPos = { x: m.x, y: m.y };
 
-  // Shift Constraint (disabled on Lazy Mouse synthetic events so 45-degree line snap is preserved)
-  if (!e?._fromLazyMouse && this.brush.type !== TOOLS.LASSO && (this.keys['shift'] || e.shiftKey) && this.lastPos) {
+  // Shift / Axis-Lock Constraint (disabled on Lazy Mouse synthetic events so 45-degree line snap is preserved)
+  if (!e?._fromLazyMouse && this.brush.type !== TOOLS.LASSO && this._isActionKeyHeld('stroke_axis_lock', e) && this.lastPos) {
       if (!this.shiftOrigin) {
           this.shiftOrigin = { ...this.lastPos };
           this.shiftLockAxis = null;
@@ -1115,7 +1120,7 @@ export function _moveStroke(e) {
           if (!this._shapeStartWorld) {
               this._shapeStartWorld = { x: m.wx, y: m.wy };
           }
-          const constrain = (this.lassoStrokeMode === 'new') && Boolean(this.keys['shift'] || e.shiftKey);
+          const constrain = (this.lassoStrokeMode === 'new') && this._isActionKeyHeld('lasso_add_hold', e);
           const poly = createShapePolygon(
               selectionSettings.shapeType || 'rect',
               this._shapeStartWorld,

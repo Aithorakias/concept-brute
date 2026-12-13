@@ -2110,7 +2110,9 @@ export function updateGizmoHoverUI(engine, clientX, clientY, isAltDown = false, 
     }
 
     engine._gizmoCursor = cursor;
-    if (engine.container && !engine.isPanning && !engine.isZooming && !engine.keys[' '] && !engine.keys['z']) {
+    const isPanHeld = engine._isActionKeyHeld ? engine._isActionKeyHeld('view_pan_drag') : Boolean(engine.keys[' ']);
+    const isZoomHeld = engine._isActionKeyHeld ? engine._isActionKeyHeld('view_zoom_drag') : Boolean(engine.keys['z']);
+    if (engine.container && !engine.isPanning && !engine.isZooming && !isPanHeld && !isZoomHeld) {
         engine.container.style.cursor = cursor;
     }
 
@@ -3114,8 +3116,10 @@ export function commitSelectionPolygon(engine, points, e = null) {
         return;
     }
     const strokeMode = engine.lassoStrokeMode;
-    const isAdditive = strokeMode === 'add' || (strokeMode === undefined && (engine.keys['shift'] || (e && e.shiftKey)));
-    const isSubtractive = strokeMode === 'subtract' || (strokeMode === undefined && (engine.keys['alt'] || (e && e.altKey)));
+    const isShiftHeld = engine._isActionKeyHeld ? engine._isActionKeyHeld('lasso_add_hold', e) : Boolean(engine.keys['shift'] || (e && e.shiftKey));
+    const isAltHeld = engine._isActionKeyHeld ? engine._isActionKeyHeld('lasso_sub_hold', e) : Boolean(engine.keys['alt'] || (e && e.altKey));
+    const isAdditive = strokeMode === 'add' || (strokeMode === undefined && isShiftHeld);
+    const isSubtractive = strokeMode === 'subtract' || (strokeMode === undefined && isAltHeld);
 
     const prevPath = engine._selectionBeforeStroke !== undefined
         ? cloneSelectionPath(engine._selectionBeforeStroke)
@@ -3156,8 +3160,10 @@ function _commitSelectionMask(engine, maskSub, e = null) {
         return false;
     }
     const strokeMode = engine.lassoStrokeMode;
-    const isAdditive = strokeMode === 'add' || (strokeMode === undefined && (engine.keys['shift'] || (e && e.shiftKey)));
-    const isSubtractive = strokeMode === 'subtract' || (strokeMode === undefined && (engine.keys['alt'] || (e && e.altKey)));
+    const isShiftHeld = engine._isActionKeyHeld ? engine._isActionKeyHeld('lasso_add_hold', e) : Boolean(engine.keys['shift'] || (e && e.shiftKey));
+    const isAltHeld = engine._isActionKeyHeld ? engine._isActionKeyHeld('lasso_sub_hold', e) : Boolean(engine.keys['alt'] || (e && e.altKey));
+    const isAdditive = strokeMode === 'add' || (strokeMode === undefined && isShiftHeld);
+    const isSubtractive = strokeMode === 'subtract' || (strokeMode === undefined && isAltHeld);
 
     const prevPath = engine._selectionBeforeStroke !== undefined
         ? cloneSelectionPath(engine._selectionBeforeStroke)

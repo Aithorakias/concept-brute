@@ -535,6 +535,11 @@ class OilBristleModel {
     let minY = Math.min(fromY, toY) - radius * 1.15;
     let maxX = Math.max(fromX, toX) + radius * 1.15;
     let maxY = Math.max(fromY, toY) + radius * 1.15;
+    let clumpMinX = Infinity;
+    let clumpMinY = Infinity;
+    let clumpMaxX = -Infinity;
+    let clumpMaxY = -Infinity;
+    let maxClumpR = 1.4;
 
     const count = this.clumps.length;
     for (let i = 0; i < count; i++) {
@@ -554,6 +559,17 @@ class OilBristleModel {
       c.curWorldY = nextY;
 
       const clumpR = Math.max(1.2, radius * c.radiusScale * clumpWidthScale * clumpSizeScale);
+      const effClumpR = clumpR > 1.4 ? clumpR : 1.4;
+      if (effClumpR > maxClumpR) maxClumpR = effClumpR;
+      const cLoX = (prevX < nextX ? prevX : nextX) - effClumpR;
+      const cHiX = (prevX > nextX ? prevX : nextX) + effClumpR;
+      const cLoY = (prevY < nextY ? prevY : nextY) - effClumpR;
+      const cHiY = (prevY > nextY ? prevY : nextY) + effClumpR;
+      if (cLoX < clumpMinX) clumpMinX = cLoX;
+      if (cHiX > clumpMaxX) clumpMaxX = cHiX;
+      if (cLoY < clumpMinY) clumpMinY = cLoY;
+      if (cHiY > clumpMaxY) clumpMaxY = cHiY;
+
       const padR = clumpR * 1.55;
       if (prevX - padR < minX) minX = prevX - padR;
       if (prevX + padR > maxX) maxX = prevX + padR;
@@ -579,6 +595,7 @@ class OilBristleModel {
 
     return {
       minX, minY, maxX, maxY,
+      clumpMinX, clumpMinY, clumpMaxX, clumpMaxY, maxClumpR,
       depleteStep,
       dirX, dirY,
       count
@@ -631,7 +648,7 @@ export function renderOilBristlePreview(engine, syncGpu = false, forceSync = fal
     const solver = getGpuOilSolver(engine, { deferCompile: true });
     const zoneCount = mode === 'blender' ? SPONGE_ZONES : (isKnife ? 24 : _bristleModel.count);
     let onAsyncSummary = null;
-    if (_pendingPreviewMode !== mode) {
+    if (forceSync || _pendingPreviewMode !== mode) {
       _pendingPreviewMode = mode;
       onAsyncSummary = (asyncSummary) => {
         if (_pendingPreviewMode === mode) _pendingPreviewMode = null;
@@ -642,7 +659,7 @@ export function renderOilBristlePreview(engine, syncGpu = false, forceSync = fal
     }
     const summary = solver && solver.readReservoirSummary(zoneCount, forceSync, onAsyncSummary);
     if (summary) {
-      _pendingPreviewMode = null;
+      if (!forceSync) _pendingPreviewMode = null;
       _applyReservoirSummary(mode, summary);
     }
   }
@@ -1021,7 +1038,9 @@ function getModeInt(modeStr) {
 // Public Stroke Lifecycle
 // ---------------------------------------------------------------------------
 export function startOilPaintStroke(engine, worldPos) {
-  cancelOilPaintStroke(engine);
+  if (engine.activeOilBrush || engine.gpuRenderer?.oilSolver?.active) {
+    cancelOilPaintStroke(engine);
+  }
 
   if (engine.currentProjectId !== '__prewarm__' && engine.app && typeof engine.app.getCurrentTipSettings === 'function') {
     const ts = engine.app.getCurrentTipSettings();
@@ -1368,6 +1387,11 @@ function runOilStep(engine, ob, from, to, radius, opacity, baseColor, pressure, 
         poreDensity: activeClumps,
         clumpSizeScale,
         clumpBuf: activeBuf,
+        clumpMinX: stepInfo ? stepInfo.clumpMinX : minX,
+        clumpMinY: stepInfo ? stepInfo.clumpMinY : minY,
+        clumpMaxX: stepInfo ? stepInfo.clumpMaxX : maxX,
+        clumpMaxY: stepInfo ? stepInfo.clumpMaxY : maxY,
+        maxClumpR: stepInfo ? stepInfo.maxClumpR : radius,
         impasto,
         shadeImpasto,
         viscosity,
