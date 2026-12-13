@@ -97,6 +97,8 @@ npm run dev
 
 You should be able to run it without .vite or any dependencies by just setting up a python server... The whole thing should be std clean. You just need a working browser to be your 'engine'.
 
+On a request I also baked everything into 1 signle .html -> download -> open the thing -> should work. [But if updates come in, single file version will be lagging behind.]
+
 ## Inspiration
 
 - [Fluid Paint by David Li](https://david.li/paint/) — inspiration for the fluid-paint interaction (ctrl+1 brush).
