@@ -192,10 +192,15 @@ precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform float u_opacity;
+uniform int u_bw;
 out vec4 outColor;
 void main() {
     vec4 col = texture(u_tex, v_uv);
     if (col.a <= 0.0005) discard;
+    if (u_bw == 1) {
+        float lum = dot(col.rgb, vec3(0.2126, 0.7152, 0.0722));
+        col.rgb = vec3(lum);
+    }
     outColor = col * u_opacity;
 }
 `;
@@ -273,7 +278,8 @@ export class SelectionGpuRenderer {
             if (!this.blitProgram) return false;
             this.blitLocs = {
                 u_tex: gl.getUniformLocation(this.blitProgram, 'u_tex'),
-                u_opacity: gl.getUniformLocation(this.blitProgram, 'u_opacity')
+                u_opacity: gl.getUniformLocation(this.blitProgram, 'u_opacity'),
+                u_bw: gl.getUniformLocation(this.blitProgram, 'u_bw')
             };
         }
         if (!this.rectBlitProgram) {
@@ -284,7 +290,8 @@ export class SelectionGpuRenderer {
                 u_dstRect: gl.getUniformLocation(this.rectBlitProgram, 'u_dstRect'),
                 u_uvSubRect: gl.getUniformLocation(this.rectBlitProgram, 'u_uvSubRect'),
                 u_tex: gl.getUniformLocation(this.rectBlitProgram, 'u_tex'),
-                u_opacity: gl.getUniformLocation(this.rectBlitProgram, 'u_opacity')
+                u_opacity: gl.getUniformLocation(this.rectBlitProgram, 'u_opacity'),
+                u_bw: gl.getUniformLocation(this.rectBlitProgram, 'u_bw')
             };
         }
 
@@ -621,7 +628,11 @@ export class SelectionGpuRenderer {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.previewTex);
         gl.uniform1i(this.blitLocs.u_tex, 0);
-        gl.uniform1f(this.blitLocs.u_opacity, opacity);
+        const activeLs = engine.layerSettings?.[engine.activeLayer];
+        const layerOp = activeLs && activeLs.opacity !== undefined ? activeLs.opacity : 1.0;
+        const layerBw = !!(activeLs && activeLs.bw) || !!engine.valueCheck;
+        gl.uniform1f(this.blitLocs.u_opacity, opacity * layerOp);
+        gl.uniform1i(this.blitLocs.u_bw, layerBw ? 1 : 0);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
 
         if (!prevBlend) gl.disable(gl.BLEND);
@@ -929,6 +940,7 @@ export class SelectionGpuRenderer {
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, useNearestBlit ? gl.NEAREST : gl.LINEAR);
             gl.uniform1i(this.rectBlitLocs.u_tex, 0);
             gl.uniform1f(this.rectBlitLocs.u_opacity, 1.0);
+            gl.uniform1i(this.rectBlitLocs.u_bw, 0);
 
             if (singleSharedBake) {
                 gl.uniform4f(this.rectBlitLocs.u_srcRect, ox, oy, ow, oh);

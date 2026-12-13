@@ -148,10 +148,9 @@ export class Engine {
     this.transformRedoHistory = [];
     this.currentStrokeDirtyChunks = new Map();
 
-    this.layerSettings = Array.from({ length: LAYERS_COUNT }, () => ({ 
-        alphaLock: false,
-        visible: true
-    }));
+    this.layerSettings = Array.from({ length: LAYERS_COUNT }, (_, i) => this.createDefaultLayerSetting(i));
+    this.layerSettingsDirty = false;
+    this.valueCheck = false;
     this.layerOrder = Array.from({ length: LAYERS_COUNT }, (_, i) => i);
     this.layerOrderDirty = false;
     
@@ -823,10 +822,208 @@ export class Engine {
       this._cancelSelectionViz();
       this._drawSelectionViz();
       this.activeLayer = 2; // Default to layer 2
+      this.layerSettings = Array.from({ length: LAYERS_COUNT }, (_, i) => this.createDefaultLayerSetting(i));
+      this.layerSettingsDirty = false;
       this.layerOrderDirty = false;
       if (this.gpuRenderer) {
           this.gpuRenderer.requestRender();
       }
+  }
+
+  getDefaultLayerName(index) {
+    return index === 0 ? 'IMG REF' : `PAINT ${index}`;
+  }
+
+  createDefaultLayerSetting(index) {
+    return {
+      id: index,
+      name: this.getDefaultLayerName(index),
+      alphaLock: false,
+      visible: true,
+      opacity: 1.0,
+      bw: false,
+      // Reserved slots for future layer injections (blend modes, channels, debug views, hierarchy)
+      blendMode: 'normal',
+      channels: { r: true, g: true, b: true, a: true },
+      debugView: 'composite',
+      parentId: null,
+      maskLayerId: null
+    };
+  }
+
+  normalizeLayerSetting(raw, index) {
+    const def = this.createDefaultLayerSetting(index);
+    if (!raw || typeof raw !== 'object') return def;
+    const rawName = typeof raw.name === 'string' ? raw.name.trim().slice(0, 24) : '';
+    const opNum = Number(raw.opacity);
+    const opacity = Number.isFinite(opNum) ? Math.max(0, Math.min(1, opNum)) : 1.0;
+    const rawCh = raw.channels && typeof raw.channels === 'object' ? raw.channels : null;
+    return {
+      ...def,
+      name: rawName || def.name,
+      alphaLock: !!raw.alphaLock,
+      visible: raw.visible !== undefined ? !!raw.visible : true,
+      opacity,
+      bw: !!raw.bw,
+      blendMode: typeof raw.blendMode === 'string' ? raw.blendMode : 'normal',
+      channels: rawCh ? {
+        r: rawCh.r !== false,
+        g: rawCh.g !== false,
+        b: rawCh.b !== false,
+        a: rawCh.a !== false
+      } : def.channels,
+      debugView: typeof raw.debugView === 'string' ? raw.debugView : 'composite',
+      parentId: raw.parentId ?? null,
+      maskLayerId: raw.maskLayerId ?? null
+    };
+  }
+
+  serializeLayerSettings() {
+    return Array.from({ length: LAYERS_COUNT }, (_, i) => {
+      const s = this.normalizeLayerSetting(this.layerSettings?.[i], i);
+      return {
+        id: i,
+        name: s.name,
+        alphaLock: s.alphaLock,
+        visible: s.visible,
+        opacity: s.opacity,
+        bw: s.bw,
+        blendMode: s.blendMode,
+        channels: { ...s.channels },
+        debugView: s.debugView,
+        parentId: s.parentId,
+        maskLayerId: s.maskLayerId
+      };
+    });
+  }
+
+  setLayerSettingsState(savedList, options = {}) {
+    const arr = Array.isArray(savedList) ? savedList : [];
+    this.layerSettings = Array.from({ length: LAYERS_COUNT }, (_, i) => this.normalizeLayerSetting(arr[i], i));
+    if (options.markDirty) {
+      this.layerSettingsDirty = true;
+    } else if (options.markDirty === false) {
+      this.layerSettingsDirty = false;
+    }
+    const useGPU = !!(this.gpuRenderer && this.gpuRenderer.supported);
+    if (!useGPU) {
+      for (let i = 0; i < LAYERS_COUNT; i++) {
+        this._syncLayerDomStyle(i);
+      }
+    }
+    this.gpuRenderer?.invalidateFloatingBgCache?.();
+    if (!options.skipRefresh) {
+      this.refresh();
+    }
+  }
+
+  getLayerName(index) {
+    const ls = this.layerSettings?.[index];
+    const name = typeof ls?.name === 'string' ? ls.name.trim() : '';
+    return name || this.getDefaultLayerName(index);
+  }
+
+  setLayerName(index, name, options = {}) {
+    if (!this.layerSettings?.[index]) return '';
+    const trimmed = typeof name === 'string' ? name.trim().slice(0, 24) : '';
+    const nextName = trimmed || this.getDefaultLayerName(index);
+    if (this.layerSettings[index].name !== nextName) {
+      this.layerSettings[index].name = nextName;
+      if (options.markDirty !== false) {
+        this.layerSettingsDirty = true;
+      }
+    }
+    return nextName;
+  }
+
+  _syncLayerDomStyle(index) {
+    const ls = this.layerSettings?.[index];
+    if (!ls) return;
+    const opacityVal = ls.opacity !== undefined ? ls.opacity : 1.0;
+    const filterVal = ls.bw ? 'grayscale(100%)' : '';
+    const dispVal = ls.visible ? 'block' : 'none';
+    if (index === 0 && this.refLayer) {
+      this.refLayer.style.display = dispVal;
+      this.refLayer.style.opacity = String(opacityVal);
+      this.refLayer.style.filter = filterVal;
+    }
+    this.chunks.forEach(chunk => {
+      const canv = chunk.canvases?.[index];
+      if (!canv) return;
+      canv.style.display = dispVal;
+      canv.style.opacity = String(opacityVal);
+      canv.style.filter = filterVal;
+    });
+  }
+
+  setLayerOpacity(index, opacity, options = {}) {
+    if (!this.layerSettings?.[index]) return 1.0;
+    const clamped = Math.max(0, Math.min(1, Number(opacity) || 0));
+    this.layerSettings[index].opacity = clamped;
+    if (options.markDirty !== false) {
+      this.layerSettingsDirty = true;
+    }
+    if (this.gpuRenderer && this.gpuRenderer.supported) {
+      this.gpuRenderer.invalidateFloatingBgCache?.();
+      this.gpuRenderer.requestRender();
+    } else {
+      this._syncLayerDomStyle(index);
+    }
+    return clamped;
+  }
+
+  setLayerBW(index, bw, options = {}) {
+    if (!this.layerSettings?.[index]) return false;
+    const next = !!bw;
+    this.layerSettings[index].bw = next;
+    if (options.markDirty !== false) {
+      this.layerSettingsDirty = true;
+    }
+    if (this.gpuRenderer && this.gpuRenderer.supported) {
+      this.gpuRenderer.invalidateFloatingBgCache?.();
+      this.gpuRenderer.requestRender();
+    } else {
+      this._syncLayerDomStyle(index);
+    }
+    return next;
+  }
+
+  setCanvasValueCheck(enabled) {
+    this.valueCheck = !!enabled;
+    if (this.gpuRenderer && this.gpuRenderer.supported) {
+      this.gpuRenderer.invalidateFloatingBgCache?.();
+      this.gpuRenderer.requestRender();
+    } else if (this.canvasWrapper) {
+      this.canvasWrapper.style.filter = this.valueCheck ? 'grayscale(100%)' : '';
+    }
+    return this.valueCheck;
+  }
+
+  getLayerStats(index) {
+    if (index === 0) {
+      return {
+        isRef: true,
+        refCount: this.referenceImages ? this.referenceImages.length : 0,
+        chunks: 0,
+        memKB: 0
+      };
+    }
+    let activeChunks = 0;
+    let totalBytes = 0;
+    this.chunks.forEach((chunk) => {
+      if (!chunk || !chunk.canvases) return;
+      if (chunk.isEmpty && chunk.isEmpty[index]) return;
+      const cv = chunk.canvases[index];
+      if (!cv || cv.width <= 0 || cv.height <= 0) return;
+      activeChunks++;
+      totalBytes += cv.width * cv.height * 4;
+    });
+    return {
+      isRef: false,
+      refCount: 0,
+      chunks: activeChunks,
+      memKB: Math.round(totalBytes / 1024)
+    };
   }
 
   normalizeLayerOrder(order) {
@@ -1001,11 +1198,16 @@ export class Engine {
           if (i <= 0) continue;
           const ls = this.layerSettings?.[i];
           if (ls && ls.visible === false) continue;
+          wctx.save();
           wctx.globalAlpha = ls ? (ls.opacity ?? 1) : 1;
+          if (ls && ls.bw && 'filter' in wctx) {
+            wctx.filter = 'grayscale(100%)';
+          }
           const canv = chunk.canvases[i];
           if (canv) {
             wctx.drawImage(canv, 0, 0, canv.width, canv.height, chunkX, chunkY, chunkW, chunkH);
           }
+          wctx.restore();
         }
       }
     });
@@ -2183,7 +2385,10 @@ export class Engine {
         canv.style.transform = 'translate3d(0, 0, 0)';
         canv.style.willChange = 'transform';
         if (this.layerSettings[i]) {
-            canv.style.display = this.layerSettings[i].visible ? 'block' : 'none';
+            const ls = this.layerSettings[i];
+            canv.style.display = ls.visible ? 'block' : 'none';
+            canv.style.opacity = String(ls.opacity !== undefined ? ls.opacity : 1.0);
+            canv.style.filter = ls.bw ? 'grayscale(100%)' : '';
         }
       }
       
@@ -2345,7 +2550,10 @@ export class Engine {
                 canv.style.transform = 'translate3d(0, 0, 0)';
                 canv.style.willChange = 'transform';
                 if (this.layerSettings[i]) {
-                    canv.style.display = this.layerSettings[i].visible ? 'block' : 'none';
+                    const ls = this.layerSettings[i];
+                    canv.style.display = ls.visible ? 'block' : 'none';
+                    canv.style.opacity = String(ls.opacity !== undefined ? ls.opacity : 1.0);
+                    canv.style.filter = ls.bw ? 'grayscale(100%)' : '';
                 }
                 chunk.element.appendChild(canv);
             }
@@ -3392,9 +3600,13 @@ export class Engine {
     const layerOrder = this.getLayerOrder();
     for (let oi = 0; oi < layerOrder.length; oi++) {
         const layer = layerOrder[oi];
-        if (this.layerSettings[layer] && !this.layerSettings[layer].visible) {
+        const ls = this.layerSettings[layer];
+        if (ls && !ls.visible) {
             continue;
         }
+        const layerOpacity = (ls && ls.opacity !== undefined) ? ls.opacity : 1.0;
+        if (layerOpacity <= 0.001) continue;
+        const layerBw = !!(ls && ls.bw);
         if (layer === 0) {
             for (let i = 0; i < this.referenceImages.length; i++) {
                 const ref = this.referenceImages[i];
@@ -3414,13 +3626,18 @@ export class Engine {
 
                 if (imgX >= 0 && imgX < ref.img.width && imgY >= 0 && imgY < ref.img.height) {
                     pctx.save();
-                    pctx.globalAlpha = ref.opacity;
+                    pctx.globalAlpha = (ref.opacity !== undefined ? ref.opacity : 1.0) * layerOpacity;
+                    if (layerBw && 'filter' in pctx) pctx.filter = 'grayscale(100%)';
                     pctx.drawImage(ref.img, Math.floor(imgX), Math.floor(imgY), 1, 1, 0, 0, 1, 1);
                     pctx.restore();
                 }
             }
         } else if (chunk && chunkPick) {
+            pctx.save();
+            pctx.globalAlpha = layerOpacity;
+            if (layerBw && 'filter' in pctx) pctx.filter = 'grayscale(100%)';
             pctx.drawImage(chunk.canvases[layer], Math.floor(chunkPick.sx), Math.floor(chunkPick.sy), chunkPick.sw, chunkPick.sh, 0, 0, 1, 1);
+            pctx.restore();
         }
     }
 
@@ -6074,21 +6291,14 @@ export class Engine {
   setLayerVisibility(index, visible) {
       if (this.layerSettings[index]) {
           this.layerSettings[index].visible = visible;
+          this.layerSettingsDirty = true;
           
           if (this.gpuRenderer && this.gpuRenderer.supported) {
               this.gpuRenderer.invalidateFloatingBgCache?.();
               this.gpuRenderer.requestRender();
               return;
           }
-          if (index === 0) {
-              this.refLayer.style.display = visible ? 'block' : 'none';
-          }
-          
-          this.chunks.forEach(chunk => {
-              if (chunk.canvases[index]) {
-                  chunk.canvases[index].style.display = visible ? 'block' : 'none';
-              }
-          });
+          this._syncLayerDomStyle(index);
       }
   }
 

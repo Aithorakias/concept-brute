@@ -107,6 +107,7 @@ uniform float u_surfacePatchMix;
 uniform sampler2D u_ccLut;
 uniform int u_ccActive;
 uniform float u_ccLutSize;
+uniform int u_bw;
 
 out vec4 outColor;
 
@@ -155,15 +156,26 @@ void main() {
         vec3 baseBg = u_solidColor.rgb;
         float bgLum = dot(baseBg, vec3(0.299, 0.587, 0.114));
         vec3 tinted = mix(baseBg * texCol * 1.06, mix(baseBg, texCol, 0.85), clamp((1.0 - bgLum) * 0.4 + 0.5, 0.0, 1.0));
-        vec3 finalBg = mix(baseBg, tinted, u_surfaceBgOpacity);
-        outColor = vec4(clamp(finalBg, 0.0, 1.0), 1.0);
+        vec3 finalBg = clamp(mix(baseBg, tinted, u_surfaceBgOpacity), 0.0, 1.0);
+        if (u_bw == 1) {
+            finalBg = vec3(dot(finalBg, vec3(0.2126, 0.7152, 0.0722)));
+        }
+        outColor = vec4(finalBg, 1.0);
     } else if (u_useSolidColor == 1) {
-        outColor = vec4(u_solidColor.rgb * u_solidColor.a * u_opacity, u_solidColor.a * u_opacity);
+        vec4 solid = vec4(u_solidColor.rgb * u_solidColor.a * u_opacity, u_solidColor.a * u_opacity);
+        if (u_bw == 1) {
+            solid.rgb = vec3(dot(solid.rgb, vec3(0.2126, 0.7152, 0.0722)));
+        }
+        outColor = solid;
     } else if (u_useSolidColor == 2) {
         if (v_uv.x > u_uvClamp.x && v_uv.x < u_uvClamp.z && v_uv.y > u_uvClamp.y && v_uv.y < u_uvClamp.w) {
             discard;
         }
-        outColor = vec4(u_solidColor.rgb * u_solidColor.a * u_opacity, u_solidColor.a * u_opacity);
+        vec4 solid2 = vec4(u_solidColor.rgb * u_solidColor.a * u_opacity, u_solidColor.a * u_opacity);
+        if (u_bw == 1) {
+            solid2.rgb = vec3(dot(solid2.rgb, vec3(0.2126, 0.7152, 0.0722)));
+        }
+        outColor = solid2;
     } else {
         vec2 uv = (u_excludeActive == 2) ? clamp(v_uv, u_uvClamp.xy, u_uvClamp.zw) : v_uv;
         vec4 texColor = texture(u_tex, uv);
@@ -183,6 +195,9 @@ void main() {
             vec3 c1 = texture(u_ccLut, vec2((b1 + uInner) / lutN, vCoord)).rgb;
             vec3 mapped = mix(c0, c1, bFrac);
             texColor.rgb = mapped * texColor.a;
+        }
+        if (u_bw == 1) {
+            texColor.rgb = vec3(dot(texColor.rgb, vec3(0.2126, 0.7152, 0.0722)));
         }
         outColor = texColor * u_opacity;
     }
@@ -237,6 +252,7 @@ uniform int u_pattern; // 0: dots, 1: lines, 2: squares, 3: crosses
 uniform float u_zoom;
 uniform int u_clipToBoard;
 uniform vec2 u_boardHalfSize;
+uniform int u_bw;
 
 out vec4 outColor;
 
@@ -284,7 +300,11 @@ void main() {
     if (finalA <= 0.002) {
         discard;
     }
-    outColor = vec4(u_gridColor.rgb * finalA, finalA);
+    vec3 col = u_gridColor.rgb * finalA;
+    if (u_bw == 1) {
+        col = vec3(dot(col, vec3(0.2126, 0.7152, 0.0722)));
+    }
+    outColor = vec4(col, finalA);
 }
 `;
 
@@ -753,7 +773,8 @@ export class GPURenderer {
       u_surfaceDebrisSpread: gl.getUniformLocation(this.quadProgram, 'u_surfaceDebrisSpread'),
       u_ccLut: gl.getUniformLocation(this.quadProgram, 'u_ccLut'),
       u_ccActive: gl.getUniformLocation(this.quadProgram, 'u_ccActive'),
-      u_ccLutSize: gl.getUniformLocation(this.quadProgram, 'u_ccLutSize')
+      u_ccLutSize: gl.getUniformLocation(this.quadProgram, 'u_ccLutSize'),
+      u_bw: gl.getUniformLocation(this.quadProgram, 'u_bw')
     };
 
     // Cache uniform locations for gridProgram
@@ -770,7 +791,8 @@ export class GPURenderer {
       u_gridColor: gl.getUniformLocation(this.gridProgram, 'u_gridColor'),
       u_pattern: gl.getUniformLocation(this.gridProgram, 'u_pattern'),
       u_clipToBoard: gl.getUniformLocation(this.gridProgram, 'u_clipToBoard'),
-      u_boardHalfSize: gl.getUniformLocation(this.gridProgram, 'u_boardHalfSize')
+      u_boardHalfSize: gl.getUniformLocation(this.gridProgram, 'u_boardHalfSize'),
+      u_bw: gl.getUniformLocation(this.gridProgram, 'u_bw')
     };
 
     // Unit quad VAO [0,0] -> [1,1]
@@ -2026,7 +2048,11 @@ export class GPURenderer {
         : '0';
       let layerVisSig = '';
       for (let l = 0; l < LAYERS_COUNT; l++) {
-        layerVisSig += (engine.layerSettings[l] && engine.layerSettings[l].visible) ? '1' : '0';
+        const ls = engine.layerSettings[l];
+        const vis = !ls || ls.visible ? '1' : '0';
+        const op = ls && ls.opacity !== undefined ? Math.round(ls.opacity * 100) : 100;
+        const bw = ls && ls.bw ? '1' : '0';
+        layerVisSig += `${vis}:${op}:${bw};`;
       }
       const layerOrderSig = (engine.getLayerOrder ? engine.getLayerOrder() : (engine.layerOrder || [0, 1, 2, 3])).join(',');
       let refSig = '0';
@@ -2038,7 +2064,7 @@ export class GPURenderer {
           refSig += `;${r.x},${r.y},${r.scale},${r.rotation},${r.opacity},${r.mirrorX ? 1 : 0},${r.mirrorY ? 1 : 0},${r.gpuDirty ? 1 : 0},${r.img && r.img.complete ? 1 : 0}`;
         }
       }
-      bgKey = `${targetW}x${targetH}|${viewW}x${viewH}|${px},${py},${zoom},${cosR.toFixed(6)},${sinR.toFixed(6)},${isMirrored}|${engine.isStatic ? 1 : 0},${engine.staticWidth},${engine.staticHeight}|${engine.canvasBg}|${engine.showGrid ? 1 : 0},${engine.gridPattern},${engine.gridSize},${engine.gridThickness},${engine.gridColor},${engine.gridIntensity}|${engine.activeLayer}|${layerVisSig}|${layerOrderSig}|${surfStateKey}|${refSig}|${this.ccPreviewEnabled ? 1 : 0},${this.ccPreviewPaused ? 1 : 0},${this.ccPreviewLayer}|${engine.chunks.size}`;
+      bgKey = `${targetW}x${targetH}|${viewW}x${viewH}|${px},${py},${zoom},${cosR.toFixed(6)},${sinR.toFixed(6)},${isMirrored}|${engine.isStatic ? 1 : 0},${engine.staticWidth},${engine.staticHeight}|${engine.canvasBg}|${engine.showGrid ? 1 : 0},${engine.gridPattern},${engine.gridSize},${engine.gridThickness},${engine.gridColor},${engine.gridIntensity}|${engine.activeLayer}|${engine.valueCheck ? 1 : 0}|${layerVisSig}|${layerOrderSig}|${surfStateKey}|${refSig}|${this.ccPreviewEnabled ? 1 : 0},${this.ccPreviewPaused ? 1 : 0},${this.ccPreviewLayer}|${engine.chunks.size}`;
       if (
         !this._floatingBgDirty &&
         this._floatingBgFbo &&
@@ -2077,17 +2103,23 @@ export class GPURenderer {
         const scY = (sel.scaleY !== undefined ? sel.scaleY : (sel.scale || 1.0)) * (sel.mirrorY ? -1.0 : 1.0);
         const rot = sel.rotation || 0;
 
+        const activeLs = engine.layerSettings?.[engine.activeLayer];
+        const layerOp = activeLs && activeLs.opacity !== undefined ? activeLs.opacity : 1.0;
+        const layerBw = !!(activeLs && activeLs.bw) || !!engine.valueCheck;
+
         gl.useProgram(this.quadProgram);
         gl.bindVertexArray(this.vao);
         gl.uniform1i(this.quadLocs.u_mode, 1);
         gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
-        gl.uniform1f(this.quadLocs.u_opacity, sel.opacity !== undefined ? sel.opacity : 1.0);
+        gl.uniform1f(this.quadLocs.u_opacity, (sel.opacity !== undefined ? sel.opacity : 1.0) * layerOp);
+        gl.uniform1i(this.quadLocs.u_bw, layerBw ? 1 : 0);
         gl.uniform4f(this.quadLocs.u_rect, pivotX, pivotY, sel.canvas.width, sel.canvas.height);
         gl.uniform4f(this.quadLocs.u_localTransform, scX, scY, Math.cos(rot), Math.sin(rot));
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.selectionTexture);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
         gl.uniform1i(this.quadLocs.u_mode, 0);
+        gl.uniform1i(this.quadLocs.u_bw, 0);
       }
     };
 
@@ -2125,6 +2157,7 @@ export class GPURenderer {
       gl.uniform1i(this.quadLocs.u_ccActive, 0);
       gl.uniform1i(this.quadLocs.u_clipToBoard, 0);
       gl.uniform1i(this.quadLocs.u_useSurfaceBg, 0);
+      gl.uniform1i(this.quadLocs.u_bw, 0);
       gl.uniform1i(this.quadLocs.u_mode, 1);
       gl.enable(gl.BLEND);
       gl.blendEquation(gl.FUNC_ADD);
@@ -2301,10 +2334,15 @@ export class GPURenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.viewport(0, 0, targetW, targetH);
 
+    const globalValueCheck = !!engine.valueCheck;
+
     // 1. Clear Desk / Infinite Canvas Background
     const bgRgb = parseHexColor(engine.canvasBg || '#ffffff');
     if (engine.isStatic) {
       gl.clearColor(24 / 255, 24 / 255, 28 / 255, 1.0);
+    } else if (globalValueCheck) {
+      const bgLum = bgRgb[0] * 0.2126 + bgRgb[1] * 0.7152 + bgRgb[2] * 0.0722;
+      gl.clearColor(bgLum, bgLum, bgLum, 1.0);
     } else {
       gl.clearColor(bgRgb[0], bgRgb[1], bgRgb[2], 1.0);
     }
@@ -2329,6 +2367,7 @@ export class GPURenderer {
     gl.uniform1i(this.quadLocs.u_ccActive, 0);
     gl.uniform1i(this.quadLocs.u_ccLut, 1);
     gl.uniform1f(this.quadLocs.u_ccLutSize, this.ccLutSize || 21);
+    gl.uniform1i(this.quadLocs.u_bw, globalValueCheck ? 1 : 0);
 
     // Resolve cached tiled surface GPU texture (0 allocations during painting)
     const surfUniforms = surfMgr ? surfMgr.getShaderUniforms() : { active: false };
@@ -2432,6 +2471,7 @@ export class GPURenderer {
       gl.uniform1i(this.gridLocs.u_pattern, pat);
       gl.uniform1i(this.gridLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
       gl.uniform2f(this.gridLocs.u_boardHalfSize, engine.staticWidth * 0.5, engine.staticHeight * 0.5);
+      gl.uniform1i(this.gridLocs.u_bw, globalValueCheck ? 1 : 0);
 
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.useProgram(this.quadProgram);
@@ -2454,7 +2494,13 @@ export class GPURenderer {
         }
       }
 
-      if (engine.layerSettings[layer] && !engine.layerSettings[layer].visible) {
+      const layerSettings = engine.layerSettings[layer];
+      if (layerSettings && !layerSettings.visible) {
+        continue;
+      }
+      const layerOpacity = (layerSettings && layerSettings.opacity !== undefined) ? layerSettings.opacity : 1.0;
+      const layerBw = !!(layerSettings && layerSettings.bw) || globalValueCheck;
+      if (layerOpacity <= 0.0005 && !(layer === engine.activeLayer && (engine.isDrawing || hasFloatingSel))) {
         continue;
       }
 
@@ -2505,6 +2551,7 @@ export class GPURenderer {
               const padV = padLocal / boxH;
               gl.uniform1i(this.quadLocs.u_useSolidColor, 2);
               gl.uniform1f(this.quadLocs.u_opacity, 0.9);
+              gl.uniform1i(this.quadLocs.u_bw, 0);
               gl.uniform4f(this.quadLocs.u_solidColor, 0.95, 0.78, 0.35, 1.0);
               gl.uniform4f(this.quadLocs.u_uvRect, 0, 0, 1, 1);
               gl.uniform4f(this.quadLocs.u_uvClamp, padU, padV, 1.0 - padU, 1.0 - padV);
@@ -2515,7 +2562,8 @@ export class GPURenderer {
             }
 
             gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
-            gl.uniform1f(this.quadLocs.u_opacity, ref.opacity !== undefined ? ref.opacity : 1.0);
+            gl.uniform1f(this.quadLocs.u_opacity, (ref.opacity !== undefined ? ref.opacity : 1.0) * layerOpacity);
+            gl.uniform1i(this.quadLocs.u_bw, layerBw ? 1 : 0);
             gl.uniform4f(this.quadLocs.u_rect, ref.x, ref.y, imgW, imgH);
             gl.uniform4f(this.quadLocs.u_localTransform, sx, sy, cosL, sinL);
             gl.activeTexture(gl.TEXTURE0);
@@ -2525,6 +2573,7 @@ export class GPURenderer {
 
           gl.uniform1i(this.quadLocs.u_mode, 0);
           gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
+          gl.uniform1i(this.quadLocs.u_bw, 0);
           gl.uniform1i(this.quadLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
         }
         continue;
@@ -2533,7 +2582,8 @@ export class GPURenderer {
       gl.uniform1i(this.quadLocs.u_mode, 0);
       gl.uniform1i(this.quadLocs.u_useSolidColor, 0);
       gl.uniform1i(this.quadLocs.u_clipToBoard, engine.isStatic ? 1 : 0);
-      gl.uniform1f(this.quadLocs.u_opacity, 1.0);
+      gl.uniform1f(this.quadLocs.u_opacity, layerOpacity);
+      gl.uniform1i(this.quadLocs.u_bw, layerBw ? 1 : 0);
 
       const activeOverlay = (layer === engine.activeLayer)
         ? (this.sumiOverlay && this.sumiOverlay.active && this.sumiOverlay.tex ? this.sumiOverlay
@@ -2672,7 +2722,7 @@ export class GPURenderer {
       // Render active strokeCanvas immediately above activeLayer
       if (layer === engine.activeLayer && engine.isDrawing) {
         const strokeOpacity = engine.brush.type === TOOLS.AIR ? 1.0 : (engine.brush.opacity ?? 1.0);
-        gl.uniform1f(this.quadLocs.u_opacity, strokeOpacity);
+        gl.uniform1f(this.quadLocs.u_opacity, strokeOpacity * layerOpacity);
 
         for (let i = 0; i < visibleChunks.length; i++) {
           const { chunk, wx, wy, cw, ch } = visibleChunks[i];
@@ -2727,6 +2777,7 @@ export class GPURenderer {
         gl.bindVertexArray(this.vao);
       }
     }
+    gl.uniform1i(this.quadLocs.u_bw, 0);
 
     if (captureFloatingCache) {
       this._floatingFgHasContent = drewFgLayer;

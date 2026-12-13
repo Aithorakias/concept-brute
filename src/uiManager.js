@@ -3044,12 +3044,40 @@ function renderLayerStack(app) {
         const btn = document.createElement('button');
         btn.className = 'layer-btn';
         btn.id = `layer-btn-${i}`;
-        btn.innerHTML = i === 0 ? 'IMG REF' : `PAINT ${i}`;
+
+        const ls = app.engine.layerSettings?.[i];
+        const layerName = app.engine.getLayerName ? app.engine.getLayerName(i) : (i === 0 ? 'IMG REF' : `PAINT ${i}`);
+        const layerOpacityPct = ls && ls.opacity !== undefined ? Math.round(ls.opacity * 100) : 100;
+        const layerBw = !!(ls && ls.bw);
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'layer-btn-name';
+        nameSpan.textContent = layerName;
+        btn.appendChild(nameSpan);
+
+        if (layerOpacityPct < 100) {
+            const opBadge = document.createElement('span');
+            opBadge.className = 'layer-btn-badge layer-btn-op-badge';
+            opBadge.textContent = `${layerOpacityPct}%`;
+            btn.appendChild(opBadge);
+        }
+        if (layerBw) {
+            const bwBadge = document.createElement('span');
+            bwBadge.className = 'layer-btn-badge layer-btn-bw-badge';
+            bwBadge.textContent = 'BW';
+            btn.appendChild(bwBadge);
+        }
+
+        btn.title = `${layerName} (${layerOpacityPct}%${layerBw ? ', B&W' : ''}) — Click active layer again for settings`;
         btn.onclick = () => {
             if (layerStack._suppressClickUntil && performance.now() < layerStack._suppressClickUntil) {
                 return;
             }
-            app.setLayer(i);
+            if (app.engine.activeLayer === i) {
+                app.toggleLayerDrawer?.(i);
+            } else {
+                app.setLayer(i);
+            }
         };
         container.appendChild(btn);
 
@@ -3068,7 +3096,9 @@ function renderLayerStack(app) {
                 e.stopPropagation();
                 if (!app.engine.layerSettings[i]) return;
                 app.engine.layerSettings[i].alphaLock = !app.engine.layerSettings[i].alphaLock;
+                app.engine.layerSettingsDirty = true;
                 lockBtn.classList.toggle('lock-active');
+                if (app.autosaveEnabled) app._triggerAutoSave?.();
             };
             controls.appendChild(lockBtn);
         }
@@ -3089,6 +3119,7 @@ function renderLayerStack(app) {
             app.engine.setLayerVisibility(i, newVis);
             visBtn.innerHTML = newVis ? eyeIcon : eyeOffIcon;
             visBtn.classList.toggle('vis-hidden', !newVis);
+            if (app.autosaveEnabled) app._triggerAutoSave?.();
         };
         controls.appendChild(visBtn);
 
@@ -3098,6 +3129,7 @@ function renderLayerStack(app) {
 
     bindLayerStackDrag(app, layerStack);
     app.layerVersions?.ensureQuickStripMounted?.();
+    app.syncLayerDrawerUI?.();
 }
 
 function bindLayerStackDrag(app, layerStack) {

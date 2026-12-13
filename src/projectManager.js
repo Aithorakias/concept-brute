@@ -1504,8 +1504,9 @@ export async function switchProject(app, id, options = {}) {
             const hasDirtyChunks = app.engine && app.engine.dirtyChunks && app.engine.dirtyChunks.size > 0;
             const hasDirtyRefs = !!(app.engine && app.engine.refsDirty);
             const hasDirtyLayerOrder = !!(app.engine && app.engine.layerOrderDirty);
+            const hasDirtyLayerSettings = !!(app.engine && app.engine.layerSettingsDirty);
             const hasDirtyLayerVersions = !!(app.layerVersions && app.layerVersions._dirtyPersist);
-            const isDirty = hasDirtyChunks || hasDirtyRefs || hasDirtyLayerOrder || hasDirtyLayerVersions;
+            const isDirty = hasDirtyChunks || hasDirtyRefs || hasDirtyLayerOrder || hasDirtyLayerSettings || hasDirtyLayerVersions;
             const currentProj = app.projects ? app.projects.find(p => p.id === outgoingId) : null;
             const outgoingReady = app._projectLoadedCompletely !== false;
             const existingThumb = (app._projectThumbsCache && app._projectThumbsCache.get(outgoingId)) || currentProj?.thumbnail;
@@ -2088,7 +2089,7 @@ export async function saveProject(app, force = false, targetProjectId = null) {
     const sumiHasCpuDirty = !!(sumi && sumi.active && ((sumi.hasCpuDirtyTiles && sumi.hasCpuDirtyTiles()) || (sumi.hasPendingSyncs && sumi.hasPendingSyncs())));
     const sumiHasDirtyPores = !!(!app.storage.isFallback && sumi && sumi.hasDirtyPassiveForProject && sumi.hasDirtyPassiveForProject(projId, engine));
     const hasDirtyLayerVersions = !!(app.layerVersions && (app.layerVersions._dirtyPersist || app.layerVersions._dirtyActiveLayers?.size > 0));
-    const preDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || engine.layerOrderDirty || hasDirtyLayerVersions || hasPendingTimelapse || sumiHasCpuDirty || sumiHasDirtyPores;
+    const preDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || engine.layerOrderDirty || engine.layerSettingsDirty || hasDirtyLayerVersions || hasPendingTimelapse || sumiHasCpuDirty || sumiHasDirtyPores;
     if (!preDirty && !force) {
         app._status('SAVED');
         app._showSaved();
@@ -2167,7 +2168,7 @@ export async function saveProject(app, force = false, targetProjectId = null) {
 
         const sumiPoresDirtyNow = !!(!app.storage.isFallback && sumi && sumi.hasDirtyPassiveForProject && sumi.hasDirtyPassiveForProject(projId, engine));
         const hasDirtyLayerVersionsNow = !!(app.layerVersions && (app.layerVersions._dirtyPersist || app.layerVersions._dirtyActiveLayers?.size > 0));
-        const isDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || engine.layerOrderDirty || hasDirtyLayerVersionsNow || hasPendingTimelapse || sumiPoresDirtyNow;
+        const isDirty = (engine.dirtyChunks && engine.dirtyChunks.size > 0) || engine.refsDirty || engine.layerOrderDirty || engine.layerSettingsDirty || hasDirtyLayerVersionsNow || hasPendingTimelapse || sumiPoresDirtyNow;
         if (!isDirty && !force) {
             app._status('SAVED');
             app._showSaved();
@@ -2233,6 +2234,10 @@ export async function saveProject(app, force = false, targetProjectId = null) {
             const order = engine.getLayerOrder ? engine.getLayerOrder() : (engine.layerOrder || [0, 1, 2, 3]);
             await app.storage.saveSetting('layerOrder', order, projId);
             engine.layerOrderDirty = false;
+        }
+        if (engine.layerSettingsDirty && engine.serializeLayerSettings) {
+            await app.storage.saveSetting('layerSettings', engine.serializeLayerSettings(), projId);
+            engine.layerSettingsDirty = false;
         }
         if (app.layerVersions && (app.layerVersions._dirtyPersist || app.layerVersions._dirtyActiveLayers?.size > 0)) {
             await app.layerVersions.saveToStorage(projId);
@@ -2561,10 +2566,18 @@ export async function generateThumbnail(app, options = {}) {
         for (let oi = 0; oi < layerOrder.length; oi++) {
             const i = layerOrder[oi];
             if (i <= 0) continue;
+            const ls = app.engine.layerSettings?.[i];
+            if (ls && !ls.visible) continue;
+            const layerOpacity = (ls && ls.opacity !== undefined) ? ls.opacity : 1.0;
+            if (layerOpacity <= 0.001) continue;
             if (chunk.isEmpty && chunk.isEmpty[i]) continue;
             const layerCanvas = chunk.canvases ? chunk.canvases[i] : null;
             if (!layerCanvas || layerCanvas.width <= 0 || layerCanvas.height <= 0) continue;
+            tctx.save();
+            tctx.globalAlpha = layerOpacity;
+            if (ls && ls.bw && 'filter' in tctx) tctx.filter = 'grayscale(100%)';
             tctx.drawImage(layerCanvas, lx, ly);
+            tctx.restore();
         }
     });
     tctx.restore();
@@ -2683,12 +2696,17 @@ export async function performExport(app) {
 
     for (let oi = 0; oi < exportOrder.length; oi++) {
         const i = exportOrder[oi];
-        if (app.engine.layerSettings[i] && !app.engine.layerSettings[i].visible) {
+        const ls = app.engine.layerSettings[i];
+        if (ls && !ls.visible) {
             continue;
         }
+        const layerOpacity = (ls && ls.opacity !== undefined) ? ls.opacity : 1.0;
+        if (layerOpacity <= 0.001) continue;
+        const layerBw = !!(ls && ls.bw);
         if (i === 0) {
             tempCtx.save();
             tempCtx.translate(-xStart, -yStart);
+            if (layerBw && 'filter' in tempCtx) tempCtx.filter = 'grayscale(100%)';
             app.engine.referenceImages.forEach(ref => {
                 tempCtx.save();
                 tempCtx.translate(ref.x, ref.y);
@@ -2696,12 +2714,15 @@ export async function performExport(app) {
                 tempCtx.scale(ref.scale, ref.scale);
                 if (ref.mirrorX) tempCtx.scale(-1, 1);
                 if (ref.mirrorY) tempCtx.scale(1, -1);
-                tempCtx.globalAlpha = ref.opacity;
+                tempCtx.globalAlpha = (ref.opacity !== undefined ? ref.opacity : 1.0) * layerOpacity;
                 tempCtx.drawImage(ref.img, -ref.img.width/2, -ref.img.height/2);
                 tempCtx.restore();
             });
             tempCtx.restore();
         } else {
+            tempCtx.save();
+            tempCtx.globalAlpha = layerOpacity;
+            if (layerBw && 'filter' in tempCtx) tempCtx.filter = 'grayscale(100%)';
             for (let ci = 0; ci < overlappingChunks.length; ci++) {
                 const { chunk, lx, ly, chunkW, chunkH } = overlappingChunks[ci];
                 if (chunk.isEmpty && chunk.isEmpty[i]) continue;
@@ -2709,6 +2730,7 @@ export async function performExport(app) {
                 if (!layerCanvas || layerCanvas.width <= 0 || layerCanvas.height <= 0) continue;
                 tempCtx.drawImage(layerCanvas, lx - xStart, ly - yStart, chunkW, chunkH);
             }
+            tempCtx.restore();
         }
     }
     

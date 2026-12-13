@@ -943,12 +943,17 @@ export class TimelapseRecorder {
 
       for (let oi = 0; oi < recOrder.length; oi++) {
         const i = recOrder[oi];
-        if (this.engine.layerSettings[i] && !this.engine.layerSettings[i].visible) continue;
+        const ls = this.engine.layerSettings[i];
+        if (ls && !ls.visible) continue;
+        const layerOpacity = (ls && ls.opacity !== undefined) ? ls.opacity : 1.0;
+        if (layerOpacity <= 0.001) continue;
+        const layerBw = !!(ls && ls.bw);
         if (i === 0) {
           if (this.engine.referenceImages.length > 0) {
             outCtx.save();
             outCtx.scale(scaleX, scaleY);
             outCtx.translate(-cropX, -cropY);
+            if (layerBw && 'filter' in outCtx) outCtx.filter = 'grayscale(100%)';
             for (let rIdx = 0; rIdx < this.engine.referenceImages.length; rIdx++) {
               const ref = this.engine.referenceImages[rIdx];
               if (!ref || !ref.img) continue;
@@ -958,13 +963,16 @@ export class TimelapseRecorder {
               outCtx.scale(ref.scale, ref.scale);
               if (ref.mirrorX) outCtx.scale(-1, 1);
               if (ref.mirrorY) outCtx.scale(1, -1);
-              outCtx.globalAlpha = ref.opacity;
+              outCtx.globalAlpha = (ref.opacity !== undefined ? ref.opacity : 1.0) * layerOpacity;
               outCtx.drawImage(ref.img, -ref.img.width / 2, -ref.img.height / 2);
               outCtx.restore();
             }
             outCtx.restore();
           }
         } else {
+          outCtx.save();
+          outCtx.globalAlpha = layerOpacity;
+          if (layerBw && 'filter' in outCtx) outCtx.filter = 'grayscale(100%)';
           for (let ci = 0; ci < visibleRecChunks.length; ci++) {
             const { chunk, destX, destY, destW, destH } = visibleRecChunks[ci];
             if (chunk.isEmpty && chunk.isEmpty[i]) continue;
@@ -972,6 +980,7 @@ export class TimelapseRecorder {
             if (!layerCanvas || layerCanvas.width === 0 || layerCanvas.height === 0) continue;
             outCtx.drawImage(layerCanvas, destX, destY, destW, destH);
           }
+          outCtx.restore();
         }
       }
 
